@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -423,18 +424,37 @@ def cleanup_expired_jobs() -> None:
             pass
 
 
-def _find_binary_version(binary: str, arg: str) -> str | None:
+_engine_meta: dict[str, object] = {
+    "ytDlpVersion": None,
+    "ffmpegAvailable": bool(shutil.which("ffmpeg")),
+    "aria2cAvailable": bool(shutil.which("aria2c")),
+}
+
+
+def _warm_engine_meta() -> None:
+    if shutil.which("yt-dlp"):
+        _engine_meta["ytDlpVersion"] = _find_binary_version("yt-dlp", "--version", timeout=20)
+    _engine_meta["ffmpegAvailable"] = bool(shutil.which("ffmpeg"))
+    _engine_meta["aria2cAvailable"] = bool(shutil.which("aria2c"))
+
+
+def _find_binary_version(binary: str, arg: str, *, timeout: int = 10) -> str | None:
     path = shutil.which(binary)
     if not path:
         return None
     import subprocess
 
     try:
-        out = subprocess.run([path, arg], capture_output=True, text=True, timeout=5, check=False)
+        out = subprocess.run([path, arg], capture_output=True, text=True, timeout=timeout, check=False)
         text = (out.stdout or out.stderr or "").splitlines()
         return text[0].strip()[:64] if text else None
     except Exception:
         return None
+
+
+@app.on_event("startup")
+def _on_startup() -> None:
+    threading.Thread(target=_warm_engine_meta, daemon=True).start()
 
 
 @app.get("/health")
@@ -443,9 +463,7 @@ def health(_: None = Depends(verify_auth)) -> dict[str, object]:
     yt_dlp = shutil.which("yt-dlp")
     return {
         "status": "ok" if yt_dlp else "missing_yt_dlp",
-        "ytDlpVersion": _find_binary_version("yt-dlp", "--version") if yt_dlp else None,
-        "ffmpegAvailable": bool(shutil.which("ffmpeg")),
-        "aria2cAvailable": bool(shutil.which("aria2c")),
+        **_engine_meta,
     }
 
 
