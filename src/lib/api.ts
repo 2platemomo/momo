@@ -37,7 +37,7 @@ import type { AppUpdateInfo } from '../types';
 export const GITHUB_REPO_URL = 'https://github.com/2platemomo/momo';
 export const GITHUB_RELEASES_URL = 'https://github.com/2platemomo/momo/releases/latest';
 export const GITHUB_ORG_URL = 'https://github.com/2platemomo';
-export const APP_VERSION = '1.3.0';
+export const APP_VERSION = '1.3.1';
 
 export async function lookupAppUpdate(): Promise<AppUpdateInfo | null> {
   let abi: string | undefined;
@@ -113,8 +113,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   defaultVideoQuality: 'best',
   defaultVideoContainer: 'mp4',
   defaultAudioFormat: 'mp3',
-  concurrentFragments: 16,
-  maxConcurrentDownloads: 4,
+  concurrentFragments: isAndroidNative() ? 4 : 8,
+  maxConcurrentDownloads: isAndroidNative() ? 2 : 3,
   useAria2cIfAvailable: false,
   embedThumbnail: false,
   embedMetadata: true,
@@ -127,7 +127,7 @@ const DEFAULT_SETTINGS: AppSettings = {
 };
 
 const STORAGE_KEYS = {
-  settings: 'momo.settings.v1',
+  settings: 'momo.settings.v2',
   history: 'momo.history.v1',
   subs: 'momo.subs.v1',
 };

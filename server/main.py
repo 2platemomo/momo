@@ -248,7 +248,7 @@ class DownloadRequestBody(BaseModel):
     subtitleLang: str = Field(default="en", max_length=32)
 
 
-app = FastAPI(title="MOMO Backend API", version="1.3.0")
+app = FastAPI(title="MOMO Backend API", version="1.3.1")
 allowed_origins = [o.strip() for o in os.environ.get("MOMO_ALLOWED_ORIGINS", "*").split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
@@ -318,9 +318,8 @@ async def inspect_media(body: InspectRequest, _: None = Depends(verify_auth)) ->
         "--no-warnings",
         "--no-check-formats",
         "--geo-bypass",
-        "--force-ipv4",
         "--socket-timeout",
-        "10",
+        "15",
         "--extractor-retries",
         "2",
         "--skip-download",
@@ -381,11 +380,9 @@ async def _run_job(job: Job, req: DownloadRequestBody, container: str, format_id
             "--no-warnings",
             "--no-playlist",
             "--geo-bypass",
-            "--force-ipv4",
-            "--throttled-rate",
-            "256K",
+            "--continue",
             "--socket-timeout",
-            "15",
+            "20",
             "--buffer-size",
             "16M",
             "--http-chunk-size",

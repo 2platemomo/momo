@@ -255,7 +255,7 @@ public class MomoEnginePlugin extends Plugin {
         res.put("ytDlp", yt);
         res.put("ffmpeg", ff);
         res.put("aria2c", ar);
-        res.put("appVersion", "1.3.0");
+        res.put("appVersion", "1.3.1");
         res.put("platform", "android");
         return res;
     }
@@ -320,10 +320,9 @@ public class MomoEnginePlugin extends Plugin {
                 req.addOption("--dump-single-json");
                 req.addOption("--no-warnings");
                 req.addOption("--no-check-formats");
-                req.addOption("--force-ipv4");
                 req.addOption("--geo-bypass");
-                req.addOption("--socket-timeout", "10");
-                req.addOption("--extractor-retries", "2");
+                req.addOption("--socket-timeout", "15");
+                req.addOption("--extractor-retries", "3");
                 req.addOption("--skip-download");
                 req.addOption(playlist ? "--flat-playlist" : "--no-playlist");
                 YoutubeDLResponse resp = YoutubeDL.getInstance().execute(req, "inspect_" + System.currentTimeMillis(), null);
@@ -348,7 +347,7 @@ public class MomoEnginePlugin extends Plugin {
         String kind = "audio".equals(call.getString("kind")) ? "audio" : "video";
         String formatId = sanitizeFormatId(kind, call.getString("formatId"));
         String container = sanitizeContainer(kind, call.getString("container"));
-        int fragments = Math.max(1, Math.min(16, call.getInt("concurrentFragments", 16)));
+        int fragments = Math.max(1, Math.min(16, call.getInt("concurrentFragments", 4)));
         boolean embedMetadata = Boolean.TRUE.equals(call.getBoolean("embedMetadata", true));
         boolean embedSubtitles = Boolean.TRUE.equals(call.getBoolean("embedSubtitles", false));
         String subtitleLang = sanitizeSubtitleLang(call.getString("subtitleLang"));
@@ -392,6 +391,8 @@ public class MomoEnginePlugin extends Plugin {
             }
 
             final long[] lastKnown = new long[]{0L, 0L}; // downloadedBytes, totalBytes
+            final long[] lastEmitAt = new long[]{0L};
+            final String[] lastStatus = new String[]{""};
             Function3<Float, Long, String, Unit> callback = (progress, etaSeconds, line) -> {
                 float pct = progress != null ? Math.max(0f, Math.min(100f, progress)) : 0f;
                 String speed = null;
@@ -421,7 +422,15 @@ public class MomoEnginePlugin extends Plugin {
                 String status = (line != null && (line.contains("[Merger]") || line.contains("[ExtractAudio]") || line.contains("[EmbedThumbnail]")))
                         ? "merging"
                         : (pct >= 99.5f ? "merging" : "downloading");
-                emitProgress(id, status, pct, speed, eta, dlBytes, totBytes, null, null);
+
+                // Throttle WebView bridge emits to ~4/sec so high-speed downloads never lag the UI.
+                long now = System.currentTimeMillis();
+                boolean statusChanged = !status.equals(lastStatus[0]);
+                if (statusChanged || now - lastEmitAt[0] >= 250L || pct >= 100f) {
+                    lastEmitAt[0] = now;
+                    lastStatus[0] = status;
+                    emitProgress(id, status, pct, speed, eta, dlBytes, totBytes, null, null);
+                }
                 return Unit.INSTANCE;
             };
 
@@ -489,16 +498,14 @@ public class MomoEnginePlugin extends Plugin {
         req.addOption("--no-warnings");
         req.addOption("--no-mtime");
         req.addOption("--no-playlist");
+        req.addOption("--continue");
         req.addOption("--geo-bypass");
-        req.addOption("--force-ipv4");
-        req.addOption("--socket-timeout", "15");
-        // Chunking + throttled-rate auto-reconnect eliminates the classic 50% CDN speed drop.
-        req.addOption("--http-chunk-size", "10M");
-        req.addOption("--throttled-rate", "256K");
+        req.addOption("--socket-timeout", "20");
         req.addOption("--concurrent-fragments", String.valueOf(Math.max(1, Math.min(16, fragments))));
         req.addOption("--retries", "15");
         req.addOption("--fragment-retries", "15");
         req.addOption("--file-access-retries", "5");
+        req.addOption("--retry-sleep", "1");
         req.addOption("--progress-template",
                 "download:MOMO|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s");
         req.addOption("--restrict-filenames");

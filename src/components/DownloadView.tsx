@@ -248,7 +248,7 @@ export function DownloadView({
             Video, audio, or playlist URL
           </label>
           <div
-            className="surface-panel"
+            className="surface-panel url-bar"
             style={{
               display: 'flex',
               flexWrap: 'wrap',

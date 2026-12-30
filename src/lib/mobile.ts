@@ -388,7 +388,7 @@ export async function testBackendHealth(settings: AppSettings): Promise<EngineSt
       name: 'aria2c',
       available: Boolean(data.aria2cAvailable),
     },
-    appVersion: '1.3.0',
+    appVersion: '1.3.1',
     platform: isIosNative() ? 'ios-remote-api' : 'remote-api',
   };
 }

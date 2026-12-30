@@ -420,6 +420,16 @@
   box-shadow: var(--shadow-subtle);
 }
 
+.url-bar:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.url-bar input:focus,
+.url-bar input:focus-visible {
+  outline: none;
+}
+
 .field-input,
 .field-select {
   width: 100%;
