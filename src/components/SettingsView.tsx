@@ -303,9 +303,14 @@ export function SettingsView({
       {/* 2platemomo Attribution */}
       <div className="surface-panel p-5 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-3.5">
-          <span className="hanko-seal" aria-hidden="true">
-            M
-          </span>
+          <img
+            src="/momo-logo.png"
+            alt=""
+            width={36}
+            height={36}
+            style={{ borderRadius: '8px', flexShrink: 0, display: 'block' }}
+            aria-hidden="true"
+          />
           <div>
             <p className="font-semibold text-sm">
               MOMO v{engine?.appVersion ?? '1.0.0'} · Built by{' '}

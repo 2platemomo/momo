@@ -33,9 +33,14 @@ export function Header({
           onClick={() => onNavigate('download')}
           aria-label="MOMO home"
         >
-          <span className="hanko-seal" aria-hidden="true">
-            M
-          </span>
+          <img
+            src="/momo-logo.png"
+            alt=""
+            width={32}
+            height={32}
+            style={{ borderRadius: '7px', flexShrink: 0, display: 'block' }}
+            aria-hidden="true"
+          />
           <span className="brand-wordmark">momo</span>
           <span className="brand-company">2platemomo</span>
         </button>
