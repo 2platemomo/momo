@@ -121,3 +121,27 @@ describe('mobile yt-dlp parsers', () => {
     expect(isLikelyPlaylistUrl('https://youtube.com/watch?v=abc&list=PL123')).toBe(true);
   });
 });
+
+describe('web preview download guard', () => {
+  it('refuses fake completed downloads when no backend API is configured', async () => {
+    const { startDownload } = await import('../src/lib/api');
+    await expect(
+      startDownload({
+        url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        title: 'Test Video',
+        uploader: 'Channel',
+        platform: 'YouTube',
+        thumbnail: null,
+        duration: 120,
+        kind: 'video',
+        formatId: 'best',
+        container: 'mp4',
+        outputDir: 'Downloads/MOMO',
+        embedThumbnail: false,
+        embedMetadata: true,
+        embedSubtitles: false,
+        subtitleLang: 'en',
+      })
+    ).rejects.toThrow(/cannot save video files directly/i);
+  });
+});

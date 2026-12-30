@@ -14,7 +14,9 @@ import {
 } from 'lucide-react';
 import {
   canOpenFiles,
+  GITHUB_RELEASES_URL,
   isTauriRuntime,
+  openExternalUrl,
   openPath,
   readClipboardText,
   revealInFolder,
@@ -276,6 +278,37 @@ export function DownloadView({
         </div>
 
         {/* Primary URL command bar */}
+        {engine?.platform === 'browser-preview' && (
+          <div
+            role="note"
+            className="surface-panel p-3.5 flex flex-wrap items-center justify-between gap-3"
+            style={{ borderColor: 'var(--status-warn)', background: 'var(--status-warn-bg)' }}
+          >
+            <p className="text-xs sm:text-sm" style={{ color: 'var(--ink)' }}>
+              <strong>Web preview mode:</strong> browsers cannot save video files directly without a backend server.
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                className="btn-primary"
+                style={{ minHeight: '32px', padding: '0 12px', fontSize: '12.5px' }}
+                onClick={() => void openExternalUrl(GITHUB_RELEASES_URL)}
+              >
+                <Download size={14} aria-hidden="true" />
+                <span>Get PC / Android app</span>
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ minHeight: '32px', fontSize: '12.5px' }}
+                onClick={onOpenSettings}
+              >
+                <span>Connect Backend API</span>
+              </button>
+            </div>
+          </div>
+        )}
+
         <form onSubmit={handleInspect} noValidate className="space-y-2">
           <label htmlFor="momo-url-input" className="sr-only">
             Video, audio, or playlist URL

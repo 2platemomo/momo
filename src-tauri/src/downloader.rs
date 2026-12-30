@@ -7,10 +7,10 @@ use crate::storage::Storage;
 use chrono::Utc;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -169,6 +169,119 @@ pub fn friendly_inspect_error(stderr: &str) -> String {
         return "The site returned a web page instead of video details. Check the link or try again later.".to_string();
     }
     trimmed.lines().last().unwrap_or(trimmed).chars().take(240).collect()
+}
+
+pub fn resolve_output_dir(requested: Option<&str>, fallback: &str) -> String {
+    let raw = requested
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let f = fallback.trim();
+            (!f.is_empty()).then_some(f)
+        });
+    let default_dir = || {
+        dirs::download_dir()
+            .or_else(dirs::home_dir)
+            .map(|p| p.join("MOMO"))
+            .unwrap_or_else(|| PathBuf::from("Downloads").join("MOMO"))
+    };
+    let Some(candidate) = raw else {
+        return default_dir().to_string_lossy().to_string();
+    };
+    let path = PathBuf::from(candidate);
+    if path.is_absolute() {
+        return path.to_string_lossy().to_string();
+    }
+    let normalized = candidate.replace('\\', "/");
+    if normalized.eq_ignore_ascii_case("Downloads/MOMO") {
+        return default_dir().to_string_lossy().to_string();
+    }
+    if let Some(home) = dirs::home_dir() {
+        return home.join(path).to_string_lossy().to_string();
+    }
+    default_dir().to_string_lossy().to_string()
+}
+
+fn is_temp_media_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".part") || lower.ends_with(".ytdl") || lower.ends_with(".temp") {
+        return true;
+    }
+    for ext in [
+        ".temp.mp4",
+        ".temp.mkv",
+        ".temp.webm",
+        ".temp.mov",
+        ".temp.flv",
+        ".temp.ts",
+        ".temp.mp3",
+        ".temp.m4a",
+        ".temp.flac",
+        ".temp.opus",
+        ".temp.wav",
+    ] {
+        if lower.ends_with(ext) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn find_saved_media_file(
+    output_dir: &str,
+    reported: Option<&str>,
+    expected_media_id: Option<&str>,
+    since: SystemTime,
+) -> Option<(String, u64)> {
+    if let Some(raw) = reported.map(str::trim).filter(|s| !s.is_empty() && *s != "NA") {
+        let p = Path::new(raw);
+        if let Ok(meta) = std::fs::metadata(p) {
+            if meta.is_file() && meta.len() > 0 {
+                return Some((raw.to_string(), meta.len()));
+            }
+        }
+    }
+
+    // Fallback scan only matches files tagged with this task's media ID so concurrent jobs never collide.
+    let marker = expected_media_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && *id != "NA")
+        .map(|id| format!("[{id}]."))?;
+
+    let cutoff = since.checked_sub(Duration::from_secs(2)).unwrap_or(SystemTime::UNIX_EPOCH);
+    let mut best: Option<(SystemTime, u64, String)> = None;
+    let entries = std::fs::read_dir(output_dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if is_temp_media_file(name) || !name.contains(&marker) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let len = meta.len();
+        if len == 0 {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if modified < cutoff {
+            continue;
+        }
+        let replace = match &best {
+            None => true,
+            Some((best_mod, best_len, _)) => modified > *best_mod || (modified == *best_mod && len > *best_len),
+        };
+        if replace {
+            best = Some((modified, len, path.to_string_lossy().to_string()));
+        }
+    }
+    best.map(|(_, len, path)| (path, len))
 }
 
 pub struct ProgressUpdate {
@@ -420,11 +533,7 @@ impl DownloadManager {
         req.subtitle_lang = Some(sanitize_subtitle_lang(req.subtitle_lang.as_deref()));
 
         let settings = self.settings.lock().await.clone();
-        let output_dir = req
-            .output_dir
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| settings.download_dir.clone());
+        let output_dir = resolve_output_dir(req.output_dir.as_deref(), &settings.download_dir);
         std::fs::create_dir_all(&output_dir)
             .map_err(|e| format!("Cannot create download directory: {e}"))?;
 
@@ -514,7 +623,8 @@ impl DownloadManager {
         let info_guard = self.take_cached_info_file(&task.request.url).await;
         let used_cache = info_guard.is_some();
 
-        let (mut ok, mut final_file, mut err_msg) = self
+        let mut attempt_started = SystemTime::now();
+        let (mut ok, mut final_file, mut media_id, mut err_msg) = self
             .exec_download_attempt(
                 &app,
                 &task_id,
@@ -539,8 +649,19 @@ impl DownloadManager {
             return;
         }
 
-        // Expired CDN URL in cached metadata: clear entry and retry once directly.
-        if !ok && used_cache {
+        let mut verified_file = if ok {
+            find_saved_media_file(
+                &task.output_dir,
+                final_file.as_deref(),
+                media_id.as_deref(),
+                attempt_started,
+            )
+        } else {
+            None
+        };
+
+        // Expired CDN URL or silent no-output run from cached metadata: clear entry and retry once directly.
+        if (!ok || verified_file.is_none()) && used_cache {
             let can_retry = {
                 let mut tasks = self.tasks.lock().await;
                 if let Some(t) = tasks.get_mut(&task_id) {
@@ -565,7 +686,8 @@ impl DownloadManager {
                 return;
             }
             self.info_cache.lock().await.remove(&task.request.url);
-            (ok, final_file, err_msg) = self
+            attempt_started = SystemTime::now();
+            (ok, final_file, media_id, err_msg) = self
                 .exec_download_attempt(
                     &app,
                     &task_id,
@@ -577,6 +699,14 @@ impl DownloadManager {
                     None,
                 )
                 .await;
+            if ok {
+                verified_file = find_saved_media_file(
+                    &task.output_dir,
+                    final_file.as_deref(),
+                    media_id.as_deref(),
+                    attempt_started,
+                );
+            }
         }
 
         let was_cancelled = {
@@ -591,21 +721,35 @@ impl DownloadManager {
         }
 
         if ok {
-            let completed = {
-                let mut tasks = self.tasks.lock().await;
-                let Some(t) = tasks.get_mut(&task_id) else {
-                    return;
+            if let Some((saved_path, saved_size)) = verified_file {
+                let completed = {
+                    let mut tasks = self.tasks.lock().await;
+                    let Some(t) = tasks.get_mut(&task_id) else {
+                        return;
+                    };
+                    t.status = DownloadStatus::Completed;
+                    t.progress = 100.0;
+                    t.speed = None;
+                    t.eta = None;
+                    t.output_path = Some(saved_path);
+                    t.downloaded_bytes = Some(saved_size);
+                    t.total_bytes = Some(saved_size);
+                    t.completed_at = Some(Utc::now().to_rfc3339());
+                    t.clone()
                 };
-                t.status = DownloadStatus::Completed;
-                t.progress = 100.0;
-                t.speed = None;
-                t.eta = None;
-                t.output_path = final_file;
-                t.completed_at = Some(Utc::now().to_rfc3339());
-                t.clone()
-            };
-            let _ = app.emit("download-updated", &completed);
-            self.push_history(completed).await;
+                let _ = app.emit("download-updated", &completed);
+                self.push_history(completed).await;
+            } else {
+                self.fail_task(
+                    &app,
+                    &task_id,
+                    &format!(
+                        "Download finished, but no file was saved in {}. Check yt-dlp/FFmpeg and retry.",
+                        task.output_dir
+                    ),
+                )
+                .await;
+            }
         } else {
             self.fail_task(
                 &app,
@@ -631,7 +775,7 @@ impl DownloadManager {
         ffmpeg_path: Option<&PathBuf>,
         aria2c_path: Option<&PathBuf>,
         info_json_path: Option<&std::path::Path>,
-    ) -> (bool, Option<String>, String) {
+    ) -> (bool, Option<String>, Option<String>, String) {
         let mut cmd = Command::new(yt_dlp);
         let output_template = PathBuf::from(&task.output_dir)
             .join("%(title).140s [%(id)s].%(ext)s")
@@ -665,6 +809,8 @@ impl DownloadManager {
             .arg("5")
             .arg("--progress-template")
             .arg("download:MOMO|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s")
+            .arg("--print")
+            .arg("before_dl:MOMO_ID|%(id)s")
             .arg("--print")
             .arg("after_move:MOMO_FILE|%(filepath)s")
             .arg("-o")
@@ -742,13 +888,13 @@ impl DownloadManager {
                 .map(|t| t.status == DownloadStatus::Cancelled)
                 .unwrap_or(true)
             {
-                return (false, None, String::new());
+                return (false, None, None, String::new());
             }
         }
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
-            Err(e) => return (false, None, format!("Could not spawn yt-dlp: {e}")),
+            Err(e) => return (false, None, None, format!("Could not spawn yt-dlp: {e}")),
         };
 
         if let Some(pid) = child.id() {
@@ -764,13 +910,14 @@ impl DownloadManager {
                 self.active_pids.lock().await.remove(task_id);
                 kill_pid_tree(pid).await;
                 let _ = child.wait().await;
-                return (false, None, String::new());
+                return (false, None, None, String::new());
             }
         }
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let mut final_file: Option<String> = None;
+        let mut media_id: Option<String> = None;
         let last_err = Arc::new(Mutex::new(String::new()));
 
         let err_buf = last_err.clone();
@@ -789,6 +936,13 @@ impl DownloadManager {
         if let Some(out) = stdout {
             let mut lines = BufReader::new(out).lines();
             while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(id) = line.strip_prefix("MOMO_ID|") {
+                    let trimmed = id.trim();
+                    if !trimmed.is_empty() && trimmed != "NA" {
+                        media_id = Some(trimmed.to_string());
+                    }
+                    continue;
+                }
                 if let Some(path) = line.strip_prefix("MOMO_FILE|") {
                     final_file = Some(path.trim().to_string());
                     continue;
@@ -826,7 +980,7 @@ impl DownloadManager {
         self.active_pids.lock().await.remove(task_id);
         let ok = matches!(status, Ok(code) if code.success());
         let err = last_err.lock().await.clone();
-        (ok, final_file, err)
+        (ok, final_file, media_id, err)
     }
 
     async fn fail_task(&self, app: &AppHandle, task_id: &str, message: &str) {
@@ -1292,5 +1446,41 @@ mod tests {
         assert!(friendly_inspect_error("ERROR: HTTP Error 403: Forbidden").contains("403"));
         assert!(friendly_inspect_error("ERROR: Sign in; login required").contains("login"));
         assert!(friendly_inspect_error("ERROR: Failed to parse JSON <html>").contains("web page"));
+    }
+
+    #[test]
+    fn resolves_relative_output_dir_to_absolute_downloads_folder() {
+        let resolved = resolve_output_dir(Some("Downloads/MOMO"), "");
+        assert!(Path::new(&resolved).is_absolute());
+        assert!(resolved.ends_with("MOMO"));
+
+        let explicit = std::env::temp_dir().join("momo-explicit-dir");
+        let explicit_str = explicit.to_string_lossy().to_string();
+        assert_eq!(resolve_output_dir(Some(&explicit_str), ""), explicit_str);
+    }
+
+    #[test]
+    fn verifies_saved_media_file_and_ignores_temp_artifacts() {
+        let dir = std::env::temp_dir().join(format!("momo-save-check-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_str = dir.to_string_lossy().to_string();
+        let start = SystemTime::now();
+
+        // Temp artifacts alone and unrelated concurrent files must not match this task.
+        std::fs::write(dir.join("video [abc].mp4.part"), b"partial").unwrap();
+        std::fs::write(dir.join("video [abc].temp.mp4"), b"merging").unwrap();
+        std::fs::write(dir.join("other [xyz].mp4"), b"other-download").unwrap();
+        assert!(find_saved_media_file(&dir_str, Some("NA"), Some("abc"), start).is_none());
+        assert!(find_saved_media_file(&dir_str, None, None, start).is_none());
+
+        // Real saved file matching this task's media ID is discovered even when MOMO_FILE wasn't printed.
+        let final_mp4 = dir.join("clip [abc].mp4");
+        std::fs::write(&final_mp4, b"0123456789").unwrap();
+        let found = find_saved_media_file(&dir_str, None, Some("abc"), start)
+            .expect("should find saved file matching media id");
+        assert_eq!(found.0, final_mp4.to_string_lossy().to_string());
+        assert_eq!(found.1, 10);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

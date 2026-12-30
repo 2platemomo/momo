@@ -26,6 +26,7 @@ import {
 import {
   isSafeExternalUrl,
   sanitizeContainer,
+  sanitizeDisplayFilename,
   sanitizeFormatId,
   sanitizeSubtitleLang,
   validateBackendApiUrl,
@@ -187,6 +188,22 @@ function emitTask(task: DownloadTask): void {
     writeLocal(STORAGE_KEYS.history, [task, ...hist.filter((h) => h.id !== task.id)].slice(0, 250));
   }
   listeners.forEach((fn) => fn(task));
+}
+
+function triggerBrowserFileDownload(fileUrl: string, title: string, container: string): void {
+  if (typeof document === 'undefined' || !isSafeExternalUrl(fileUrl)) return;
+  const link = document.createElement('a');
+  link.href = fileUrl;
+  link.download = `${sanitizeDisplayFilename(title)}.${container}`;
+  link.rel = 'noopener noreferrer';
+  // Prevent cross-origin responses without Content-Disposition: attachment from replacing this tab.
+  if (typeof window !== 'undefined' && new URL(fileUrl).origin !== window.location.origin) {
+    link.target = '_blank';
+  }
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
 }
 
 function formatTaskLabel(request: DownloadRequest): string {
@@ -598,6 +615,9 @@ export async function startDownload(request: DownloadRequest): Promise<DownloadT
         };
         emitTask(updated);
         if (state.status === 'completed' || state.status === 'failed' || state.status === 'cancelled') {
+          if (state.status === 'completed' && state.fileUrl && !isTauriRuntime() && !isCapacitorNative()) {
+            triggerBrowserFileDownload(state.fileUrl, cur.title, cur.container);
+          }
           stopPolling(jobId);
           backendJobSettings.delete(jobId);
           return;
@@ -626,87 +646,9 @@ export async function startDownload(request: DownloadRequest): Promise<DownloadT
     throw new Error('Configure your HTTPS MOMO Backend API URL in Settings to download on iOS.');
   }
 
-  // Browser preview simulation (only when no backend URL is set on pure web).
-  const totalBytes =
-    safeRequest.kind === 'audio'
-      ? safeRequest.formatId === 'id:251'
-        ? 5_033_164
-        : safeRequest.formatId === 'id:140'
-        ? 4_194_304
-        : 9_961_472
-      : safeRequest.formatId === 'best' || safeRequest.formatId === 'height:2160'
-      ? 184_549_376
-      : safeRequest.formatId === 'height:1440'
-      ? 98_566_144
-      : safeRequest.formatId === 'height:720'
-      ? 26_214_400
-      : 54_525_952;
-
-  const task: DownloadTask = {
-    id: `preview-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-    url: safeRequest.url,
-    title: safeRequest.title || safeRequest.url,
-    uploader: safeRequest.uploader,
-    platform: safeRequest.platform,
-    thumbnail: safeRequest.thumbnail,
-    duration: safeRequest.duration,
-    kind: safeRequest.kind,
-    formatLabel,
-    container: safeRequest.container,
-    outputDir: safeRequest.outputDir || settings.downloadDir,
-    outputPath: null,
-    status: 'downloading',
-    progress: 14,
-    speed: '—',
-    eta: '—',
-    downloadedBytes: Math.round(totalBytes * 0.14),
-    totalBytes,
-    error: null,
-    createdAt: new Date().toISOString(),
-    completedAt: null,
-    request: safeRequest,
-  };
-  emitTask(task);
-
-  const gen = nextGeneration(task.id);
-  const timer = window.setInterval(() => {
-    if (pollGenerations.get(task.id) !== gen) {
-      window.clearInterval(timer);
-      return;
-    }
-    const cur = localQueue.find((t) => t.id === task.id);
-    if (!cur || cur.status === 'cancelled' || cur.status === 'completed' || cur.status === 'failed') {
-      window.clearInterval(timer);
-      pollTimers.delete(task.id);
-      return;
-    }
-    const nextProgress = Math.min(100, cur.progress + 22);
-    const updated: DownloadTask =
-      nextProgress >= 100
-        ? {
-            ...cur,
-            status: 'completed',
-            progress: 100,
-            speed: null,
-            eta: null,
-            downloadedBytes: totalBytes,
-            outputPath: null,
-            completedAt: new Date().toISOString(),
-          }
-        : {
-            ...cur,
-            status: nextProgress >= 92 ? 'merging' : 'downloading',
-            progress: nextProgress,
-            downloadedBytes: Math.round((totalBytes * nextProgress) / 100),
-          };
-    emitTask(updated);
-    if (updated.status === 'completed') {
-      window.clearInterval(timer);
-      pollTimers.delete(task.id);
-    }
-  }, 550);
-  pollTimers.set(task.id, timer);
-  return task;
+  throw new Error(
+    'This website cannot save video files directly to your PC without a server. Use the free MOMO Desktop/Android app from GitHub Releases, or connect your HTTPS Backend API in Settings.'
+  );
 }
 
 export async function cancelDownload(id: string): Promise<void> {

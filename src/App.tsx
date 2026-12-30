@@ -223,7 +223,7 @@ export function App() {
           </div>
         )}
 
-        {view === 'download' && (
+        <div hidden={view !== 'download'}>
           <DownloadView
             settings={settings}
             engine={engine}
@@ -248,7 +248,7 @@ export function App() {
             }}
             onOpenSettings={() => setView('settings')}
           />
-        )}
+        </div>
 
         {view === 'library' && (
           <LibraryView
