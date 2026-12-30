@@ -1,5 +1,4 @@
-import { Github, Moon, Sun } from 'lucide-react';
-import { GITHUB_REPO_URL, openExternalUrl } from '../lib/api';
+import { Moon, Sun } from 'lucide-react';
 import type { AppView } from '../types';
 
 interface HeaderProps {
@@ -13,8 +12,7 @@ interface HeaderProps {
 const NAV_ITEMS: { id: AppView; index: string; label: string }[] = [
   { id: 'download', index: '01', label: 'Download' },
   { id: 'library', index: '02', label: 'Library' },
-  { id: 'feeds', index: '03', label: 'Feeds' },
-  { id: 'settings', index: '04', label: 'Settings' },
+  { id: 'settings', index: '03', label: 'Settings' },
 ];
 
 export function Header({
@@ -42,7 +40,6 @@ export function Header({
             aria-hidden="true"
           />
           <span className="brand-wordmark">momo</span>
-          <span className="brand-company">2platemomo</span>
         </button>
 
         <nav className="nav-tabs" aria-label="Primary navigation">
@@ -71,15 +68,6 @@ export function Header({
         </nav>
 
         <div className="top-actions">
-          <button
-            type="button"
-            className="btn-secondary"
-            onClick={() => void openExternalUrl(GITHUB_REPO_URL)}
-            aria-label="Open 2platemomo MOMO repository on GitHub"
-          >
-            <Github size={15} aria-hidden="true" />
-            <span className="hidden sm:inline">GitHub</span>
-          </button>
           <button
             type="button"
             className="btn-icon"

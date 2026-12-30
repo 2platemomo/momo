@@ -22,7 +22,6 @@ import {
 import {
   formatBytes,
   formatDuration,
-  detectPlatformFromUrl,
   isActiveStatus,
   isValidHttpUrl,
   statusLabel,
@@ -111,10 +110,13 @@ export function DownloadView({
     try {
       const info = await onInspect(target);
       setInspected(info);
+      // Always default to highest possible quality available ('best') first.
       const preferred =
         kind === 'video'
-          ? info.videoFormats.find((f) => f.formatId === `height:${settings.defaultVideoQuality}`) ??
-            info.videoFormats[0]
+          ? (settings.defaultVideoQuality === 'best'
+              ? info.videoFormats[0]
+              : info.videoFormats.find((f) => f.formatId === `height:${settings.defaultVideoQuality}`) ??
+                info.videoFormats[0])
           : info.audioFormats[0];
       setSelectedFormatId(preferred?.formatId ?? (kind === 'video' ? 'best' : 'bestaudio'));
     } catch (err) {
@@ -124,36 +126,12 @@ export function DownloadView({
     }
   }
 
-  async function handleQuickBestDownload() {
-    const target = url.trim();
-    if (!isValidHttpUrl(target)) {
-      setUrlError('Enter a valid video URL starting with https:// or http://.');
-      urlInputRef.current?.focus();
-      return;
-    }
-    setStarting(true);
-    setUrlError(null);
-    try {
-      const platform = detectPlatformFromUrl(target);
-      const req: DownloadRequest = {
-        url: target,
-        title: `${platform} Video (Highest Quality)`,
-        platform,
-        kind: 'video',
-        formatId: 'best',
-        container: settings.defaultVideoContainer || 'mp4',
-        outputDir: settings.downloadDir,
-        embedThumbnail: settings.embedThumbnail,
-        embedMetadata: settings.embedMetadata,
-        embedSubtitles: settings.embedSubtitles,
-        subtitleLang: settings.subtitleLang || 'en',
-      };
-      await onStartDownload(req);
-      statusRegionRef.current?.focus?.();
-    } catch (err) {
-      setUrlError(err instanceof Error ? err.message : 'Could not start instant download.');
-    } finally {
-      setStarting(false);
+  function handleInputPaste(e: React.ClipboardEvent<HTMLInputElement>) {
+    const pasted = e.clipboardData?.getData('text')?.trim() ?? '';
+    if (isValidHttpUrl(pasted)) {
+      window.setTimeout(() => {
+        void handleInspect(undefined, pasted);
+      }, 0);
     }
   }
 
@@ -302,7 +280,8 @@ export function DownloadView({
                   setUrl(e.target.value);
                   if (urlError) setUrlError(null);
                 }}
-                placeholder="https://youtube.com/watch?v=... or any supported media link"
+                onPaste={handleInputPaste}
+                placeholder="Paste video link…"
                 aria-invalid={urlError ? 'true' : undefined}
                 aria-describedby={urlError ? 'momo-url-error' : 'momo-url-hint'}
                 style={{
@@ -328,27 +307,20 @@ export function DownloadView({
               </button>
               <button
                 type="submit"
-                className="btn-secondary"
+                className="btn-primary"
                 disabled={inspecting || starting}
               >
                 {inspecting ? (
                   <>
-                    <Loader2 size={15} className="animate-spin" aria-hidden="true" />
-                    <span>Checking…</span>
+                    <Loader2 size={16} className="animate-spin" aria-hidden="true" />
+                    <span>Fetching…</span>
                   </>
                 ) : (
-                  <span>Formats</span>
+                  <>
+                    <Download size={16} aria-hidden="true" />
+                    <span>Download</span>
+                  </>
                 )}
-              </button>
-              <button
-                type="button"
-                className="btn-primary"
-                onClick={() => void handleQuickBestDownload()}
-                disabled={starting}
-                title="Skip slow metadata check and download highest possible video quality immediately"
-              >
-                <Download size={16} aria-hidden="true" />
-                <span>{starting ? 'Starting…' : 'Best Now'}</span>
               </button>
             </div>
           </div>
@@ -365,8 +337,7 @@ export function DownloadView({
               </p>
             ) : (
               <p id="momo-url-hint" className="text-xs" style={{ color: 'var(--ink-muted)' }}>
-                YouTube, Instagram, TikTok, X, Reddit, Vimeo, SoundCloud, and 1000+ sites. Press{' '}
-                <kbd className="font-mono">Ctrl+K</kbd> to focus.
+                Paste any link to see all quality options first.
               </p>
             )}
             <button
@@ -790,12 +761,12 @@ export function DownloadView({
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono tabular" style={{ color: 'var(--ink-muted)' }}>
                     <span>
                       {task.progress.toFixed(1)}%
-                      {task.downloadedBytes != null && (
+                      {task.downloadedBytes != null && task.downloadedBytes > 0 ? (
                         <>
                           {' '}· {formatBytes(task.downloadedBytes)}
-                          {task.totalBytes != null ? ` / ${formatBytes(task.totalBytes)}` : ''}
+                          {task.totalBytes != null && task.totalBytes > 0 ? ` / ${formatBytes(task.totalBytes)}` : ''}
                         </>
-                      )}
+                      ) : null}
                     </span>
                     <span>
                       {task.speed ? `${task.speed}` : ''}

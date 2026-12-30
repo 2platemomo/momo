@@ -26,7 +26,6 @@ import com.yausername.youtubedl_android.YoutubeDLRequest;
 import com.yausername.youtubedl_android.YoutubeDLResponse;
 
 import java.io.BufferedInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -36,12 +35,15 @@ import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import kotlin.Unit;
@@ -49,16 +51,22 @@ import kotlin.jvm.functions.Function3;
 
 @CapacitorPlugin(name = "MomoEngine")
 public class MomoEnginePlugin extends Plugin {
-    private static final int MAX_FEED_BYTES = 2 * 1024 * 1024; // 2 MB cap
     private static final int MAX_URL_LEN = 2048;
     private static final long AUTO_UPDATE_INTERVAL_MS = 12L * 60L * 60L * 1000L; // 12 hours
     private static final String PREFS_NAME = "momo_engine_prefs";
     private static final String PREF_LAST_UPDATE = "yt_dlp_last_auto_update_ms";
+    private static final String TRUSTED_RELEASE_PREFIX =
+            "https://github.com/2platemomo/momo/releases/download/";
+    private static final long MAX_UPDATE_APK_BYTES = 260L * 1024L * 1024L;
 
     private static final Pattern FORMAT_ID_PATTERN =
             Pattern.compile("^(best|bestaudio|height:\\d{3,4}|id:[a-zA-Z0-9._-]+)$");
     private static final Pattern SUBTITLE_LANG_PATTERN =
             Pattern.compile("^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})?(,[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})?)*$");
+    private static final Pattern RAW_PROGRESS_PATTERN = Pattern.compile(
+            "\\[download\\]\\s+([0-9.]+)%\\s+of\\s+~?\\s*([0-9.]+)\\s*([KMGTP]?i?B)(?:\\s+at\\s+([0-9.]+\\s*[KMGTP]?i?B/s))?(?:\\s+ETA\\s+([0-9:]+))?",
+            Pattern.CASE_INSENSITIVE
+    );
     private static final Set<String> VIDEO_CONTAINERS =
             new HashSet<>(Arrays.asList("mp4", "mkv", "webm"));
     private static final Set<String> AUDIO_CONTAINERS =
@@ -76,13 +84,12 @@ public class MomoEnginePlugin extends Plugin {
     @Override
     public void load() {
         super.load();
-        // Pre-warm engine immediately AND auto-update yt-dlp to latest nightly in the background (zero user action).
+        // Pre-warm engine immediately AND auto-update yt-dlp to latest nightly in background (zero manual steps).
         executor.execute(() -> {
             try {
                 ensureInitialized();
                 autoUpdateIfDue();
             } catch (Exception ignored) {
-                // Reported via engineStatus if initialization fails.
             }
         });
     }
@@ -126,7 +133,6 @@ public class MomoEnginePlugin extends Plugin {
                 performUpdate(ctx, "nightly");
                 prefs.edit().putLong(PREF_LAST_UPDATE, now).apply();
             } catch (Exception ignored) {
-                // Retry next launch if offline.
             }
         }
     }
@@ -179,7 +185,7 @@ public class MomoEnginePlugin extends Plugin {
     }
 
     private String sanitizeContainer(String kind, String raw) {
-        String c = raw == null ? "" : raw.trim().toLowerCase();
+        String c = raw == null ? "" : raw.trim().toLowerCase(Locale.ROOT);
         if ("audio".equals(kind)) {
             return AUDIO_CONTAINERS.contains(c) ? c : "mp3";
         }
@@ -218,7 +224,7 @@ public class MomoEnginePlugin extends Plugin {
     }
 
     private static boolean isLikelyPlaylistUrl(String url) {
-        String lower = url.toLowerCase();
+        String lower = url.toLowerCase(Locale.ROOT);
         return lower.contains("list=") || lower.contains("/playlist") || lower.contains("/channel/") || lower.contains("/@");
     }
 
@@ -249,9 +255,19 @@ public class MomoEnginePlugin extends Plugin {
         res.put("ytDlp", yt);
         res.put("ffmpeg", ff);
         res.put("aria2c", ar);
-        res.put("appVersion", "1.2.1");
+        res.put("appVersion", "1.3.0");
         res.put("platform", "android");
         return res;
+    }
+
+    @PluginMethod
+    public void getDeviceAbi(PluginCall call) {
+        String abi = (Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0)
+                ? Build.SUPPORTED_ABIS[0]
+                : "arm64-v8a";
+        JSObject res = new JSObject();
+        res.put("abi", abi);
+        call.resolve(res);
     }
 
     @PluginMethod
@@ -304,9 +320,10 @@ public class MomoEnginePlugin extends Plugin {
                 req.addOption("--dump-single-json");
                 req.addOption("--no-warnings");
                 req.addOption("--no-check-formats");
+                req.addOption("--force-ipv4");
                 req.addOption("--geo-bypass");
-                req.addOption("--socket-timeout", "15");
-                req.addOption("--extractor-retries", "3");
+                req.addOption("--socket-timeout", "10");
+                req.addOption("--extractor-retries", "2");
                 req.addOption("--skip-download");
                 req.addOption(playlist ? "--flat-playlist" : "--no-playlist");
                 YoutubeDLResponse resp = YoutubeDL.getInstance().execute(req, "inspect_" + System.currentTimeMillis(), null);
@@ -338,7 +355,7 @@ public class MomoEnginePlugin extends Plugin {
 
         JSObject started = new JSObject();
         started.put("started", true);
-        started.put("outputDir", "Downloads/MOMO");
+        started.put("outputDir", "video".equals(kind) ? "Movies/MOMO" : "Downloads/MOMO");
         call.resolve(started);
 
         executor.execute(() -> runDownload(
@@ -374,17 +391,40 @@ public class MomoEnginePlugin extends Plugin {
                 return;
             }
 
+            final long[] lastKnown = new long[]{0L, 0L}; // downloadedBytes, totalBytes
             Function3<Float, Long, String, Unit> callback = (progress, etaSeconds, line) -> {
                 float pct = progress != null ? Math.max(0f, Math.min(100f, progress)) : 0f;
+                String speed = null;
                 String eta = (etaSeconds != null && etaSeconds >= 0) ? formatEta(etaSeconds) : null;
+                Long dlBytes = null;
+                Long totBytes = null;
+
+                if (line != null) {
+                    ParsedLine parsed = parseProgressLine(line);
+                    if (parsed != null) {
+                        pct = Math.max(pct, parsed.progress);
+                        if (parsed.speed != null) speed = parsed.speed;
+                        if (parsed.eta != null) eta = parsed.eta;
+                        if (parsed.downloadedBytes != null) {
+                            dlBytes = parsed.downloadedBytes;
+                            lastKnown[0] = dlBytes;
+                        }
+                        if (parsed.totalBytes != null) {
+                            totBytes = parsed.totalBytes;
+                            lastKnown[1] = totBytes;
+                        }
+                    }
+                }
+                if (dlBytes == null && lastKnown[0] > 0) dlBytes = lastKnown[0];
+                if (totBytes == null && lastKnown[1] > 0) totBytes = lastKnown[1];
+
                 String status = (line != null && (line.contains("[Merger]") || line.contains("[ExtractAudio]") || line.contains("[EmbedThumbnail]")))
                         ? "merging"
                         : (pct >= 99.5f ? "merging" : "downloading");
-                emitProgress(id, status, pct, null, eta, null, null, null, null);
+                emitProgress(id, status, pct, speed, eta, dlBytes, totBytes, null, null);
                 return Unit.INSTANCE;
             };
 
-            // Attempt 1: Native yt-dlp multi-fragment download (no aria2c crash on HLS/403, no mutagen thumbnail crash).
             try {
                 activeProcessIds.put(id, pid1);
                 YoutubeDLRequest req = buildDownloadRequest(
@@ -395,7 +435,6 @@ public class MomoEnginePlugin extends Plugin {
             } catch (YoutubeDL.CanceledException e) {
                 throw e;
             } catch (Exception firstErr) {
-                // Attempt 2: Maximum-compatibility fallback (zero postprocessors, universal best selector, unique process ID).
                 File producedAlready = findLargestMediaFile(workDir);
                 if (producedAlready == null) {
                     activeProcessIds.put(id, pid2);
@@ -420,7 +459,7 @@ public class MomoEnginePlugin extends Plugin {
             }
 
             long size = produced.length();
-            String savedUri = saveToPublicDownloads(produced);
+            String savedUri = saveToPublicMedia(produced, "video".equals(kind));
             emitProgress(id, "completed", 100f, null, null, size, size, savedUri, null);
         } catch (YoutubeDL.CanceledException e) {
             emitProgress(id, "cancelled", 0f, null, null, null, null, null, null);
@@ -446,14 +485,22 @@ public class MomoEnginePlugin extends Plugin {
     ) {
         YoutubeDLRequest req = new YoutubeDLRequest(url);
         req.addOption("--newline");
+        req.addOption("--progress");
         req.addOption("--no-warnings");
         req.addOption("--no-mtime");
         req.addOption("--no-playlist");
         req.addOption("--geo-bypass");
-        req.addOption("--socket-timeout", "20");
+        req.addOption("--force-ipv4");
+        req.addOption("--socket-timeout", "15");
+        // Chunking + throttled-rate auto-reconnect eliminates the classic 50% CDN speed drop.
+        req.addOption("--http-chunk-size", "10M");
+        req.addOption("--throttled-rate", "256K");
         req.addOption("--concurrent-fragments", String.valueOf(Math.max(1, Math.min(16, fragments))));
-        req.addOption("--retries", "10");
-        req.addOption("--fragment-retries", "10");
+        req.addOption("--retries", "15");
+        req.addOption("--fragment-retries", "15");
+        req.addOption("--file-access-retries", "5");
+        req.addOption("--progress-template",
+                "download:MOMO|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s");
         req.addOption("--restrict-filenames");
         req.addOption("-o", new File(workDir, "%(title).100s [%(id)s].%(ext)s").getAbsolutePath());
 
@@ -493,7 +540,7 @@ public class MomoEnginePlugin extends Plugin {
         if (files == null) return null;
         File best = null;
         for (File f : files) {
-            String n = f.getName().toLowerCase();
+            String n = f.getName().toLowerCase(Locale.ROOT);
             if (f.isFile() && f.length() > 0 && !n.endsWith(".part") && !n.endsWith(".ytdl") && !n.endsWith(".temp")) {
                 if (best == null || f.length() > best.length()) {
                     best = f;
@@ -503,32 +550,49 @@ public class MomoEnginePlugin extends Plugin {
         return best;
     }
 
-    private String saveToPublicDownloads(File source) throws Exception {
+    private String saveToPublicMedia(File source, boolean isVideo) throws Exception {
         String name = source.getName().replaceAll("[^a-zA-Z0-9._()\\- \\[\\]]", "_");
-        if (name.isEmpty()) name = "momo-video.mp4";
+        if (name.isEmpty()) name = isVideo ? "momo-video.mp4" : "momo-audio.mp3";
         String mime = guessMimeType(name);
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ContentResolver resolver = getContext().getContentResolver();
             Uri uri = null;
-            try {
-                ContentValues values = new ContentValues();
-                values.put(MediaStore.Downloads.DISPLAY_NAME, name);
-                values.put(MediaStore.Downloads.MIME_TYPE, mime);
-                values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/MOMO");
-                values.put(MediaStore.Downloads.IS_PENDING, 1);
-                uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-            } catch (Exception ignored) {
-                // Retry with generic octet-stream MIME if device rejects exotic container (e.g., mkv/webm).
-                ContentValues values = new ContentValues();
-                values.put(MediaStore.Downloads.DISPLAY_NAME, name);
-                values.put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream");
-                values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/MOMO");
-                values.put(MediaStore.Downloads.IS_PENDING, 1);
-                uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+
+            // Prefer Movies/MOMO via MediaStore.Video so downloaded videos immediately appear in Gallery + Photos + Files.
+            if (isVideo && mime.startsWith("video/")) {
+                try {
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.Video.Media.DISPLAY_NAME, name);
+                    values.put(MediaStore.Video.Media.MIME_TYPE, mime);
+                    values.put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/MOMO");
+                    values.put(MediaStore.Video.Media.IS_PENDING, 1);
+                    uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values);
+                } catch (Exception ignored) {
+                    uri = null;
+                }
             }
+
             if (uri == null) {
-                throw new IllegalStateException("Could not create MediaStore entry in Downloads/MOMO.");
+                try {
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.Downloads.DISPLAY_NAME, name);
+                    values.put(MediaStore.Downloads.MIME_TYPE, mime);
+                    values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/MOMO");
+                    values.put(MediaStore.Downloads.IS_PENDING, 1);
+                    uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                } catch (Exception ignored) {
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.Downloads.DISPLAY_NAME, name);
+                    values.put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream");
+                    values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/MOMO");
+                    values.put(MediaStore.Downloads.IS_PENDING, 1);
+                    uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                }
+            }
+
+            if (uri == null) {
+                throw new IllegalStateException("Could not save file to device storage.");
             }
             try (InputStream in = new FileInputStream(source);
                  OutputStream out = resolver.openOutputStream(uri)) {
@@ -536,13 +600,14 @@ public class MomoEnginePlugin extends Plugin {
                 copyStream(in, out);
             }
             ContentValues done = new ContentValues();
-            done.put(MediaStore.Downloads.IS_PENDING, 0);
+            done.put(MediaStore.MediaColumns.IS_PENDING, 0);
             resolver.update(uri, done, null, null);
             return uri.toString();
         } else {
-            File targetDir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "MOMO");
+            String dirType = isVideo ? Environment.DIRECTORY_MOVIES : Environment.DIRECTORY_DOWNLOADS;
+            File targetDir = new File(Environment.getExternalStoragePublicDirectory(dirType), "MOMO");
             if (!targetDir.exists() && !targetDir.mkdirs()) {
-                throw new IllegalStateException("Could not create Downloads/MOMO folder.");
+                throw new IllegalStateException("Could not create MOMO folder.");
             }
             File dest = new File(targetDir, name);
             try (InputStream in = new FileInputStream(source);
@@ -551,6 +616,109 @@ public class MomoEnginePlugin extends Plugin {
             }
             return dest.getAbsolutePath();
         }
+    }
+
+    @PluginMethod
+    public void downloadAndInstallUpdate(PluginCall call) {
+        String urlStr = call.getString("url", "");
+        String expectedSha = call.getString("expectedSha256", "");
+        String version = call.getString("version", "latest");
+
+        if (urlStr == null || !urlStr.startsWith(TRUSTED_RELEASE_PREFIX) || !urlStr.endsWith(".apk")) {
+            call.reject("Blocked untrusted update URL.");
+            return;
+        }
+        if (expectedSha == null || !expectedSha.matches("^[a-fA-F0-9]{64}$")) {
+            call.reject("Missing valid SHA-256 verification hash.");
+            return;
+        }
+
+        executor.execute(() -> {
+            File updateDir = new File(getContext().getCacheDir(), "updates");
+            File apkFile = new File(updateDir, "momo-update-" + sanitizeId(version) + ".apk");
+            HttpURLConnection conn = null;
+            try {
+                if (!updateDir.exists() && !updateDir.mkdirs()) {
+                    call.reject("Could not create update cache folder.");
+                    return;
+                }
+                URL currentUrl = new URL(urlStr);
+                int redirects = 0;
+                while (true) {
+                    if (!"https".equalsIgnoreCase(currentUrl.getProtocol())) {
+                        call.reject("Update aborted: non-HTTPS redirect blocked.");
+                        return;
+                    }
+                    conn = (HttpURLConnection) currentUrl.openConnection();
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setConnectTimeout(15000);
+                    conn.setReadTimeout(30000);
+                    conn.setRequestProperty("User-Agent", "MOMO-Updater/1.3");
+                    int code = conn.getResponseCode();
+                    if (code >= 300 && code < 400) {
+                        String loc = conn.getHeaderField("Location");
+                        conn.disconnect();
+                        if (loc == null || ++redirects > 5) {
+                            call.reject("Too many redirects downloading update.");
+                            return;
+                        }
+                        currentUrl = new URL(loc);
+                        continue;
+                    }
+                    if (code < 200 || code >= 300) {
+                        call.reject("Update download failed (HTTP " + code + ").");
+                        return;
+                    }
+                    break;
+                }
+
+                MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                long total = 0L;
+                try (InputStream in = new BufferedInputStream(conn.getInputStream());
+                     OutputStream out = new FileOutputStream(apkFile)) {
+                    byte[] buf = new byte[16384];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        total += n;
+                        if (total > MAX_UPDATE_APK_BYTES) {
+                            throw new SecurityException("Update APK exceeded safe size limit.");
+                        }
+                        digest.update(buf, 0, n);
+                        out.write(buf, 0, n);
+                    }
+                    out.flush();
+                }
+
+                byte[] actualBytes = digest.digest();
+                byte[] expectedBytes = hexToBytes(expectedSha.toLowerCase(Locale.ROOT));
+                if (!MessageDigest.isEqual(actualBytes, expectedBytes)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    apkFile.delete();
+                    call.reject("Security check failed: APK SHA-256 mismatch.");
+                    return;
+                }
+
+                Uri apkUri = FileProvider.getUriForFile(
+                        getContext(),
+                        getContext().getPackageName() + ".fileprovider",
+                        apkFile
+                );
+                Intent install = new Intent(Intent.ACTION_VIEW);
+                install.setDataAndType(apkUri, "application/vnd.android.package-archive");
+                install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                getContext().startActivity(install);
+
+                JSObject res = new JSObject();
+                res.put("installed", true);
+                call.resolve(res);
+            } catch (Exception e) {
+                //noinspection ResultOfMethodCallIgnored
+                if (apkFile.exists()) apkFile.delete();
+                call.reject("Update failed: " + safeMessage(e));
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        });
     }
 
     @PluginMethod
@@ -600,56 +768,94 @@ public class MomoEnginePlugin extends Plugin {
 
     @PluginMethod
     public void fetchFeed(PluginCall call) {
-        String safeUrl = validateHttpUrl(call.getString("url"));
-        if (safeUrl == null) {
-            call.reject("Enter a valid RSS or Atom feed URL.");
-            return;
+        call.reject("Feeds removed in MOMO v1.3.");
+    }
+
+    private static class ParsedLine {
+        final float progress;
+        final String speed;
+        final String eta;
+        final Long downloadedBytes;
+        final Long totalBytes;
+
+        ParsedLine(float progress, String speed, String eta, Long downloadedBytes, Long totalBytes) {
+            this.progress = progress;
+            this.speed = speed;
+            this.eta = eta;
+            this.downloadedBytes = downloadedBytes;
+            this.totalBytes = totalBytes;
         }
-        executor.execute(() -> {
-            HttpURLConnection conn = null;
-            try {
-                URL url = new URL(safeUrl);
-                conn = (HttpURLConnection) url.openConnection();
-                conn.setRequestMethod("GET");
-                conn.setConnectTimeout(15000);
-                conn.setReadTimeout(15000);
-                conn.setInstanceFollowRedirects(true);
-                conn.setRequestProperty("User-Agent", "MOMO/1.2 (+https://github.com/2platemomo/momo)");
+    }
 
-                int code = conn.getResponseCode();
-                if (code < 200 || code >= 300) {
-                    call.reject("Feed returned HTTP " + code);
-                    return;
+    private static ParsedLine parseProgressLine(String line) {
+        String trimmed = line.trim();
+        if (trimmed.startsWith("MOMO|")) {
+            String[] parts = trimmed.substring(5).split("\\|", -1);
+            if (parts.length >= 6) {
+                try {
+                    float pct = Float.parseFloat(parts[0].trim().replace("%", ""));
+                    pct = Math.max(0f, Math.min(100f, pct));
+                    String speed = cleanMetric(parts[1]);
+                    String eta = cleanMetric(parts[2]);
+                    Long dl = parseLongSafe(parts[3]);
+                    Long tot = parseLongSafe(parts[4]);
+                    if (tot == null) tot = parseLongSafe(parts[5]);
+                    return new ParsedLine(pct, speed, eta, dl, tot);
+                } catch (Exception ignored) {
                 }
-                String finalUrl = conn.getURL().toString();
-                if (validateHttpUrl(finalUrl) == null) {
-                    call.reject("Feed redirected to an unsupported URL.");
-                    return;
-                }
-
-                try (InputStream in = new BufferedInputStream(conn.getInputStream());
-                     ByteArrayOutputStream out = new ByteArrayOutputStream()) {
-                    byte[] buf = new byte[8192];
-                    int total = 0;
-                    int n;
-                    while ((n = in.read(buf)) != -1) {
-                        total += n;
-                        if (total > MAX_FEED_BYTES) {
-                            call.reject("Feed response exceeded 2 MB limit.");
-                            return;
-                        }
-                        out.write(buf, 0, n);
-                    }
-                    JSObject res = new JSObject();
-                    res.put("xml", out.toString(StandardCharsets.UTF_8.name()));
-                    call.resolve(res);
-                }
-            } catch (Exception e) {
-                call.reject("Could not fetch feed: " + safeMessage(e));
-            } finally {
-                if (conn != null) conn.disconnect();
             }
-        });
+        }
+        Matcher m = RAW_PROGRESS_PATTERN.matcher(trimmed);
+        if (m.find()) {
+            try {
+                float pct = Float.parseFloat(m.group(1));
+                double totVal = Double.parseDouble(m.group(2));
+                String unit = m.group(3);
+                long totBytes = toBytes(totVal, unit);
+                long dlBytes = Math.round(totBytes * (pct / 100.0));
+                String speed = m.group(4) != null ? m.group(4).trim() : null;
+                String eta = m.group(5) != null ? m.group(5).trim() : null;
+                return new ParsedLine(Math.max(0f, Math.min(100f, pct)), speed, eta, dlBytes, totBytes);
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static long toBytes(double value, String unit) {
+        String u = unit.toUpperCase(Locale.ROOT);
+        double mult = 1;
+        if (u.startsWith("K")) mult = u.contains("I") ? 1024d : 1000d;
+        else if (u.startsWith("M")) mult = u.contains("I") ? 1024d * 1024d : 1e6;
+        else if (u.startsWith("G")) mult = u.contains("I") ? 1024d * 1024d * 1024d : 1e9;
+        else if (u.startsWith("T")) mult = u.contains("I") ? Math.pow(1024d, 4) : 1e12;
+        return Math.round(value * mult);
+    }
+
+    private static Long parseLongSafe(String raw) {
+        try {
+            String t = raw.trim();
+            if (t.isEmpty() || t.equals("NA") || t.equals("None")) return null;
+            return Long.parseLong(t);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static String cleanMetric(String raw) {
+        String t = raw == null ? "" : raw.trim();
+        if (t.isEmpty() || t.equals("NA") || t.equals("Unknown") || t.equals("None")) return null;
+        return t;
+    }
+
+    private static byte[] hexToBytes(String hex) {
+        int len = hex.length();
+        byte[] data = new byte[len / 2];
+        for (int i = 0; i < len; i += 2) {
+            data[i / 2] = (byte) ((Character.digit(hex.charAt(i), 16) << 4)
+                    + Character.digit(hex.charAt(i + 1), 16));
+        }
+        return data;
     }
 
     private void emitProgress(
@@ -680,7 +886,7 @@ public class MomoEnginePlugin extends Plugin {
         String ext = "";
         int dot = filename.lastIndexOf('.');
         if (dot >= 0 && dot < filename.length() - 1) {
-            ext = filename.substring(dot + 1).toLowerCase();
+            ext = filename.substring(dot + 1).toLowerCase(Locale.ROOT);
         }
         String mapped = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
         return mapped != null ? mapped : "*/*";
@@ -690,8 +896,8 @@ public class MomoEnginePlugin extends Plugin {
         long h = seconds / 3600;
         long m = (seconds % 3600) / 60;
         long s = seconds % 60;
-        if (h > 0) return String.format("%d:%02d:%02d", h, m, s);
-        return String.format("%02d:%02d", m, s);
+        if (h > 0) return String.format(Locale.ROOT, "%d:%02d:%02d", h, m, s);
+        return String.format(Locale.ROOT, "%02d:%02d", m, s);
     }
 
     private static String sanitizeId(String raw) {

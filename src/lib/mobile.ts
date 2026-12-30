@@ -53,6 +53,12 @@ export interface MomoEnginePlugin {
   cancelDownload(options: { id: string }): Promise<void>;
   openFile(options: { path: string }): Promise<void>;
   fetchFeed(options: { url: string }): Promise<{ xml: string }>;
+  getDeviceAbi(): Promise<{ abi: string }>;
+  downloadAndInstallUpdate(options: {
+    url: string;
+    expectedSha256: string;
+    version: string;
+  }): Promise<{ installed: boolean }>;
   addListener(
     eventName: 'downloadProgress',
     listenerFunc: (event: MomoProgressEvent) => void
@@ -382,7 +388,7 @@ export async function testBackendHealth(settings: AppSettings): Promise<EngineSt
       name: 'aria2c',
       available: Boolean(data.aria2cAvailable),
     },
-    appVersion: '1.2.1',
+    appVersion: '1.3.0',
     platform: isIosNative() ? 'ios-remote-api' : 'remote-api',
   };
 }

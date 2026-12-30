@@ -139,4 +139,15 @@ export interface EngineStatus {
   platform: string;
 }
 
-export type AppView = 'download' | 'library' | 'feeds' | 'settings';
+export type AppView = 'download' | 'library' | 'settings';
+
+export interface AppUpdateInfo {
+  version: string;
+  tagName: string;
+  notes: string;
+  releaseUrl: string;
+  apkUrl?: string | null;
+  apkName?: string | null;
+  apkSize?: number | null;
+  apkSha256?: string | null;
+}

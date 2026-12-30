@@ -31,11 +31,41 @@ import {
   validateBackendApiUrl,
   validateSafeMediaUrl,
 } from './security';
+import { checkForAppUpdate } from './updater';
+import type { AppUpdateInfo } from '../types';
 
 export const GITHUB_REPO_URL = 'https://github.com/2platemomo/momo';
 export const GITHUB_RELEASES_URL = 'https://github.com/2platemomo/momo/releases/latest';
 export const GITHUB_ORG_URL = 'https://github.com/2platemomo';
-export const APP_VERSION = '1.2.1';
+export const APP_VERSION = '1.3.0';
+
+export async function lookupAppUpdate(): Promise<AppUpdateInfo | null> {
+  let abi: string | undefined;
+  if (isAndroidNative()) {
+    try {
+      const res = await MomoEngine.getDeviceAbi();
+      abi = res.abi;
+    } catch {
+      abi = undefined;
+    }
+  }
+  return checkForAppUpdate(APP_VERSION, abi);
+}
+
+export async function installAppUpdate(info: AppUpdateInfo): Promise<void> {
+  if (!isAndroidNative() || !info.apkUrl) {
+    await openExternalUrl(info.releaseUrl);
+    return;
+  }
+  if (!info.apkSha256) {
+    throw new Error('Release is missing SHA-256 digest verification.');
+  }
+  await MomoEngine.downloadAndInstallUpdate({
+    url: info.apkUrl,
+    expectedSha256: info.apkSha256,
+    version: info.version,
+  });
+}
 
 const INSPECT_CACHE_TTL_MS = 5 * 60 * 1000;
 const INSPECT_CACHE_MAX = 50;
@@ -79,14 +109,14 @@ export function getRuntimeLabel(): 'desktop' | 'android' | 'ios' | 'web' {
 }
 
 const DEFAULT_SETTINGS: AppSettings = {
-  downloadDir: isAndroidNative() ? 'Downloads/MOMO' : isIosNative() ? 'Files/MOMO' : 'Downloads/MOMO',
-  defaultVideoQuality: '1080',
+  downloadDir: isAndroidNative() ? 'Movies/MOMO' : isIosNative() ? 'Files/MOMO' : 'Downloads/MOMO',
+  defaultVideoQuality: 'best',
   defaultVideoContainer: 'mp4',
   defaultAudioFormat: 'mp3',
   concurrentFragments: 16,
   maxConcurrentDownloads: 4,
-  useAria2cIfAvailable: true,
-  embedThumbnail: true,
+  useAria2cIfAvailable: false,
+  embedThumbnail: false,
   embedMetadata: true,
   embedSubtitles: false,
   subtitleLang: 'en',

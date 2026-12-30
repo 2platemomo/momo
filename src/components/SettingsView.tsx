@@ -1,23 +1,26 @@
 import { useRef, useState } from 'react';
-import { FolderOpen, Github, RefreshCw, ShieldCheck } from 'lucide-react';
+import { Download, FolderOpen, Github, RefreshCw, ShieldCheck } from 'lucide-react';
 import {
   APP_VERSION,
-  GITHUB_ORG_URL,
   GITHUB_RELEASES_URL,
   GITHUB_REPO_URL,
   getRuntimeLabel,
+  installAppUpdate,
   isTauriRuntime,
+  lookupAppUpdate,
   openExternalUrl,
   pickDirectory,
   upgradeYtDlp,
 } from '../lib/api';
-import { testBackendHealth } from '../lib/mobile';
+import { isAndroidNative, testBackendHealth } from '../lib/mobile';
 import { validateBackendApiUrl } from '../lib/security';
-import type { AppSettings, EngineStatus } from '../types';
+import type { AppSettings, AppUpdateInfo, EngineStatus } from '../types';
 
 interface SettingsViewProps {
   settings: AppSettings;
   engine: EngineStatus | null;
+  updateInfo: AppUpdateInfo | null;
+  onUpdateFound: (info: AppUpdateInfo | null) => void;
   onSave: (next: AppSettings) => Promise<void>;
   onRefreshEngine: () => Promise<void>;
 }
@@ -25,12 +28,17 @@ interface SettingsViewProps {
 export function SettingsView({
   settings,
   engine,
+  updateInfo,
+  onUpdateFound,
   onSave,
   onRefreshEngine,
 }: SettingsViewProps) {
   const [upgrading, setUpgrading] = useState(false);
+  const [checkingApp, setCheckingApp] = useState(false);
+  const [installingApp, setInstallingApp] = useState(false);
   const [testingApi, setTestingApi] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [appUpdateMessage, setAppUpdateMessage] = useState<string | null>(null);
   const [apiMessage, setApiMessage] = useState<string | null>(null);
   const apiTestReqId = useRef(0);
   const inDesktop = isTauriRuntime();
@@ -47,9 +55,7 @@ export function SettingsView({
 
   async function handleChooseDir() {
     const selected = await pickDirectory(settings.downloadDir);
-    if (selected) {
-      update('downloadDir', selected);
-    }
+    if (selected) update('downloadDir', selected);
   }
 
   async function handleUpgradeYtDlp() {
@@ -63,6 +69,37 @@ export function SettingsView({
       setStatusMessage(err instanceof Error ? err.message : 'Update failed.');
     } finally {
       setUpgrading(false);
+    }
+  }
+
+  async function handleCheckAppUpdate() {
+    setCheckingApp(true);
+    setAppUpdateMessage(null);
+    try {
+      const found = await lookupAppUpdate();
+      onUpdateFound(found);
+      setAppUpdateMessage(
+        found
+          ? `New version v${found.version} ready (SHA-256 verified).`
+          : `You are on the latest version (v${APP_VERSION}).`
+      );
+    } catch {
+      setAppUpdateMessage('Could not check GitHub Releases right now.');
+    } finally {
+      setCheckingApp(false);
+    }
+  }
+
+  async function handleInstallAppUpdate() {
+    if (!updateInfo) return;
+    setInstallingApp(true);
+    setAppUpdateMessage(null);
+    try {
+      await installAppUpdate(updateInfo);
+    } catch (err) {
+      setAppUpdateMessage(err instanceof Error ? err.message : 'Install failed.');
+    } finally {
+      setInstallingApp(false);
     }
   }
 
@@ -103,7 +140,7 @@ export function SettingsView({
     <section aria-labelledby="settings-heading" className="space-y-6 pt-2">
       <div className="space-y-1.5">
         <p className="mono-label" style={{ color: 'var(--accent)' }}>
-          04 / Preferences & Engine
+          03 / Preferences
         </p>
         <h1
           id="settings-heading"
@@ -115,10 +152,10 @@ export function SettingsView({
       </div>
 
       <div className="grid gap-5" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(290px, 1fr))' }}>
-        {/* Download Speed & Output */}
+        {/* Download Preferences */}
         <div className="surface-panel p-5 space-y-4">
           <h2 className="mono-label" style={{ color: 'var(--ink-secondary)' }}>
-            Downloads & speed
+            Downloads
           </h2>
 
           <div className="space-y-1.5">
@@ -143,28 +180,28 @@ export function SettingsView({
             </div>
             {runtime === 'android' && (
               <span className="block text-xs" style={{ color: 'var(--ink-muted)' }}>
-                Saved safely to your phone&apos;s public Downloads/MOMO folder via Android MediaStore.
+                Saved directly to Movies/MOMO (visible in Gallery &amp; Files).
               </span>
             )}
           </div>
 
           <div className="grid grid-cols-2 gap-3">
             <label className="space-y-1.5">
-              <span className="text-sm font-medium">Default video</span>
+              <span className="text-sm font-medium">Default quality</span>
               <select
                 className="field-select"
                 value={settings.defaultVideoQuality}
                 onChange={(e) => update('defaultVideoQuality', e.target.value)}
               >
+                <option value="best">Best available</option>
                 <option value="2160">2160p 4K</option>
                 <option value="1440">1440p QHD</option>
                 <option value="1080">1080p HD</option>
                 <option value="720">720p</option>
-                <option value="best">Best available</option>
               </select>
             </label>
             <label className="space-y-1.5">
-              <span className="text-sm font-medium">Video container</span>
+              <span className="text-sm font-medium">Container</span>
               <select
                 className="field-select"
                 value={settings.defaultVideoContainer}
@@ -177,37 +214,10 @@ export function SettingsView({
             </label>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
-            <label className="space-y-1.5">
-              <span className="text-sm font-medium">Audio format</span>
-              <select
-                className="field-select"
-                value={settings.defaultAudioFormat}
-                onChange={(e) => update('defaultAudioFormat', e.target.value)}
-              >
-                <option value="mp3">MP3</option>
-                <option value="m4a">M4A</option>
-                <option value="flac">FLAC</option>
-                <option value="opus">OPUS</option>
-                <option value="wav">WAV</option>
-              </select>
-            </label>
-            <label className="space-y-1.5">
-              <span className="text-sm font-medium">Subtitle lang</span>
-              <input
-                type="text"
-                className="field-input font-mono text-xs"
-                value={settings.subtitleLang}
-                onChange={(e) => update('subtitleLang', e.target.value)}
-                placeholder="en"
-              />
-            </label>
-          </div>
-
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-sm">
               <label htmlFor="setting-frags" className="font-medium">
-                Parallel fragments
+                Parallel speed streams
               </label>
               <span className="font-mono tabular text-xs" style={{ color: 'var(--accent)' }}>
                 {settings.concurrentFragments}x
@@ -245,25 +255,14 @@ export function SettingsView({
               style={{ accentColor: 'var(--accent)' }}
             />
           </div>
-
-          <label className="inline-flex items-center gap-2 text-sm cursor-pointer">
-            <input
-              type="checkbox"
-              checked={settings.useAria2cIfAvailable}
-              onChange={(e) => update('useAria2cIfAvailable', e.target.checked)}
-              style={{ accentColor: 'var(--accent)', width: '15px', height: '15px' }}
-            />
-            <span>Multi-connection speed boost (when available)</span>
-          </label>
         </div>
 
-        {/* Auth, Mobile API, Appearance & Binary Status */}
+        {/* Appearance, Updates, API & Engine */}
         <div className="space-y-5">
           <div className="surface-panel p-5 space-y-4">
             <h2 className="mono-label" style={{ color: 'var(--ink-secondary)' }}>
-              Appearance & auth
+              Theme
             </h2>
-
             <div className="flex items-center gap-2" role="group" aria-label="Theme selection">
               <button
                 type="button"
@@ -282,25 +281,46 @@ export function SettingsView({
                 Obsidian (Dark)
               </button>
             </div>
+          </div>
 
-            {inDesktop && (
-              <label className="block space-y-1.5">
-                <span className="text-sm font-medium">Browser cookies</span>
-                <select
-                  className="field-select"
-                  value={settings.cookiesFromBrowser}
-                  onChange={(e) => update('cookiesFromBrowser', e.target.value)}
-                >
-                  <option value="none">None</option>
-                  <option value="chrome">Chrome</option>
-                  <option value="edge">Microsoft Edge</option>
-                  <option value="firefox">Firefox</option>
-                  <option value="brave">Brave</option>
-                </select>
-                <span className="block text-xs" style={{ color: 'var(--ink-muted)' }}>
-                  Helps download age-gated or member videos you already have access to.
+          <div className="surface-panel p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="mono-label" style={{ color: 'var(--ink-secondary)' }}>
+                App updates (v{APP_VERSION})
+              </h2>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => void handleCheckAppUpdate()}
+                disabled={checkingApp}
+              >
+                <RefreshCw size={13} className={checkingApp ? 'animate-spin' : ''} aria-hidden="true" />
+                <span>{checkingApp ? 'Checking…' : 'Check update'}</span>
+              </button>
+            </div>
+
+            {updateInfo && (
+              <button
+                type="button"
+                className="btn-primary w-full"
+                disabled={installingApp}
+                onClick={() => void handleInstallAppUpdate()}
+              >
+                <Download size={15} aria-hidden="true" />
+                <span>
+                  {installingApp
+                    ? 'Downloading & verifying SHA-256…'
+                    : isAndroidNative() && updateInfo.apkUrl
+                    ? `Install v${updateInfo.version}`
+                    : `Open v${updateInfo.version}`}
                 </span>
-              </label>
+              </button>
+            )}
+
+            {appUpdateMessage && (
+              <p role="status" className="text-xs font-mono" style={{ color: 'var(--ink-secondary)' }}>
+                {appUpdateMessage}
+              </p>
             )}
           </div>
 
@@ -308,7 +328,7 @@ export function SettingsView({
             <div className="surface-panel p-5 space-y-3.5">
               <div className="flex items-center justify-between gap-2">
                 <h2 className="mono-label" style={{ color: 'var(--ink-secondary)' }}>
-                  Mobile Backend API {runtime === 'ios' ? '(Required on iOS)' : '(Optional)'}
+                  Backend API {runtime === 'ios' ? '(Required on iOS)' : '(Optional)'}
                 </h2>
                 <button
                   type="button"
@@ -320,39 +340,26 @@ export function SettingsView({
                   <span>{testingApi ? 'Testing…' : 'Test API'}</span>
                 </button>
               </div>
-
-              <label className="block space-y-1">
-                <span className="text-sm font-medium">HTTPS Server URL</span>
-                <input
-                  type="url"
-                  inputMode="url"
-                  autoComplete="off"
-                  spellCheck={false}
-                  className="field-input font-mono text-xs"
-                  value={settings.backendApiUrl ?? ''}
-                  onChange={(e) => update('backendApiUrl', e.target.value)}
-                  placeholder="https://momo-api.yourdomain.com"
-                />
-              </label>
-
-              <label className="block space-y-1">
-                <span className="text-sm font-medium">API Bearer Key (optional)</span>
-                <input
-                  type="password"
-                  autoComplete="off"
-                  className="field-input font-mono text-xs"
-                  value={settings.backendApiKey ?? ''}
-                  onChange={(e) => update('backendApiKey', e.target.value)}
-                  placeholder="Matches MOMO_API_KEY on server"
-                />
-              </label>
-
-              <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>
-                {runtime === 'android'
-                  ? 'Leave empty to use Android on-device yt-dlp + FFmpeg directly.'
-                  : 'iOS blocks embedded yt-dlp binaries. Point to your self-hosted MOMO server (server/ folder in repo). HTTPS required for remote hosts.'}
-              </p>
-
+              <input
+                type="url"
+                inputMode="url"
+                autoComplete="off"
+                spellCheck={false}
+                className="field-input font-mono text-xs"
+                value={settings.backendApiUrl ?? ''}
+                onChange={(e) => update('backendApiUrl', e.target.value)}
+                placeholder="https://momo-api.yourdomain.com"
+                aria-label="HTTPS Server URL"
+              />
+              <input
+                type="password"
+                autoComplete="off"
+                className="field-input font-mono text-xs"
+                value={settings.backendApiKey ?? ''}
+                onChange={(e) => update('backendApiKey', e.target.value)}
+                placeholder="API Bearer Key (optional)"
+                aria-label="API Bearer Key"
+              />
               {apiMessage && (
                 <p role="status" className="text-xs font-mono" style={{ color: 'var(--ink-secondary)' }}>
                   {apiMessage}
@@ -361,10 +368,10 @@ export function SettingsView({
             </div>
           )}
 
-          <div className="surface-panel p-5 space-y-4">
+          <div className="surface-panel p-5 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <h2 className="mono-label" style={{ color: 'var(--ink-secondary)' }}>
-                Download components
+                Engine
               </h2>
               <button
                 type="button"
@@ -373,24 +380,23 @@ export function SettingsView({
                 disabled={upgrading}
               >
                 <RefreshCw size={13} className={upgrading ? 'animate-spin' : ''} aria-hidden="true" />
-                <span>{upgrading ? 'Updating…' : 'Check updates'}</span>
+                <span>{upgrading ? 'Updating…' : 'Refresh engine'}</span>
               </button>
             </div>
-
-            <div className="space-y-2 text-sm">
+            <div className="space-y-1.5 text-sm">
               {[engine?.ytDlp, engine?.ffmpeg, engine?.aria2c].map((bin, idx) => {
                 const label = componentLabels[idx];
                 const ok = Boolean(bin?.available);
                 return (
                   <div
                     key={label}
-                    className="flex items-center justify-between gap-3 py-1.5"
+                    className="flex items-center justify-between gap-3 py-1"
                     style={{ borderBottom: idx < 2 ? '1px solid var(--border)' : 0 }}
                   >
                     <span className="text-sm">{label}</span>
                     <div className="flex items-center gap-2 min-w-0">
                       {bin?.version && (
-                        <span className="text-xs font-mono truncate max-w-[160px]" style={{ color: 'var(--ink-muted)' }}>
+                        <span className="text-xs font-mono truncate max-w-[140px]" style={{ color: 'var(--ink-muted)' }}>
                           {bin.version}
                         </span>
                       )}
@@ -402,7 +408,6 @@ export function SettingsView({
                 );
               })}
             </div>
-
             {statusMessage && (
               <p role="status" className="text-xs font-mono" style={{ color: 'var(--ink-secondary)' }}>
                 {statusMessage}
@@ -412,51 +417,22 @@ export function SettingsView({
         </div>
       </div>
 
-      {/* Pre-configured Repository & Attribution */}
-      <div className="surface-panel p-5 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-3.5">
-          <img
-            src="/momo-logo.png"
-            alt=""
-            width={36}
-            height={36}
-            style={{ borderRadius: '8px', flexShrink: 0, display: 'block' }}
-            aria-hidden="true"
-          />
-          <div>
-            <p className="font-semibold text-sm">
-              MOMO v{engine?.appVersion ?? APP_VERSION} · Built by{' '}
-              <button
-                type="button"
-                className="underline underline-offset-2"
-                onClick={() => void openExternalUrl(GITHUB_ORG_URL)}
-              >
-                2platemomo
-              </button>
-            </p>
-            <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>
-              Repository pre-configured · Zero manual repo setup · MIT License.
-            </p>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            className="btn-secondary"
-            onClick={() => void openExternalUrl(GITHUB_RELEASES_URL)}
-          >
-            <span>Releases</span>
-          </button>
-          <button
-            type="button"
-            className="btn-secondary"
-            onClick={() => void openExternalUrl(GITHUB_REPO_URL)}
-          >
-            <Github size={15} aria-hidden="true" />
-            <span>github.com/2platemomo/momo</span>
-          </button>
-        </div>
+      <div className="flex flex-wrap items-center gap-2 pt-1">
+        <button
+          type="button"
+          className="btn-secondary"
+          onClick={() => void openExternalUrl(GITHUB_RELEASES_URL)}
+        >
+          <span>Releases</span>
+        </button>
+        <button
+          type="button"
+          className="btn-secondary"
+          onClick={() => void openExternalUrl(GITHUB_REPO_URL)}
+        >
+          <Github size={14} aria-hidden="true" />
+          <span>2platemomo/momo</span>
+        </button>
       </div>
     </section>
   );
