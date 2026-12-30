@@ -130,14 +130,19 @@ def sanitize_subtitle_lang(raw: str | None) -> str:
 
 def build_video_selector(format_id: str) -> str:
     if format_id == "best":
-        return "bestvideo+bestaudio/best"
+        return "bestvideo*+bestaudio/best"
     if format_id.startswith("height:"):
         h = int(format_id.split(":", 1)[1])
-        return f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
+        return f"bestvideo*[height<={h}]+bestaudio/best[height<={h}]/bestvideo*+bestaudio/best"
     if format_id.startswith("id:"):
         fid = format_id.split(":", 1)[1]
-        return f"{fid}+bestaudio/best"
-    return "bestvideo+bestaudio/best"
+        return f"{fid}+bestaudio/{fid}/best"
+    return "bestvideo*+bestaudio/best"
+
+
+def _is_likely_playlist(url: str) -> bool:
+    lower = url.lower()
+    return "list=" in lower or "/playlist" in lower or "/channel/" in lower or "/@" in lower
 
 
 def safe_job_dir(job_id: str) -> Path:
@@ -243,7 +248,7 @@ class DownloadRequestBody(BaseModel):
     subtitleLang: str = Field(default="en", max_length=32)
 
 
-app = FastAPI(title="MOMO Backend API", version="1.1.0")
+app = FastAPI(title="MOMO Backend API", version="1.2.0")
 allowed_origins = [o.strip() for o in os.environ.get("MOMO_ALLOWED_ORIGINS", "*").split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
@@ -306,22 +311,45 @@ async def inspect_media(body: InspectRequest, _: None = Depends(verify_auth)) ->
     if not yt_dlp:
         raise HTTPException(status_code=503, detail="yt-dlp is not installed on this server.")
 
-    proc = await asyncio.create_subprocess_exec(
+    playlist_flag = "--flat-playlist" if _is_likely_playlist(safe_url) else "--no-playlist"
+    base_cmd = [
         yt_dlp,
         "--dump-single-json",
         "--no-warnings",
-        "--flat-playlist",
+        "--no-check-formats",
+        "--geo-bypass",
+        "--socket-timeout",
+        "12",
+        "--extractor-retries",
+        "2",
         "--skip-download",
-        "--",
-        safe_url,
+        playlist_flag,
+    ]
+    proc = await asyncio.create_subprocess_exec(
+        *base_cmd, "--", safe_url,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
     try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=45)
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=35)
     except asyncio.TimeoutError:
         proc.kill()
         raise HTTPException(status_code=504, detail="Metadata inspection timed out.") from None
+
+    # Retry once with Chrome TLS impersonation for Cloudflare/bot-gated sites.
+    if proc.returncode != 0:
+        retry = await asyncio.create_subprocess_exec(
+            *base_cmd, "--impersonate", "chrome", "--", safe_url,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            r_out, r_err = await asyncio.wait_for(retry.communicate(), timeout=40)
+            if retry.returncode == 0:
+                proc = retry
+                stdout, stderr = r_out, r_err
+        except asyncio.TimeoutError:
+            retry.kill()
 
     if proc.returncode != 0:
         msg = (stderr.decode("utf-8", errors="ignore").strip().splitlines() or ["Could not inspect URL."])[-1]
@@ -350,11 +378,21 @@ async def _run_job(job: Job, req: DownloadRequestBody, container: str, format_id
             "--newline",
             "--progress",
             "--no-warnings",
+            "--no-playlist",
+            "--geo-bypass",
+            "--socket-timeout",
+            "20",
+            "--buffer-size",
+            "16M",
+            "--http-chunk-size",
+            "10M",
             "--restrict-filenames",
             "--concurrent-fragments",
-            "8",
+            "16",
             "--retries",
-            "8",
+            "10",
+            "--fragment-retries",
+            "10",
             "--progress-template",
             "download:MOMO|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s",
             "--print",

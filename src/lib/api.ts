@@ -35,7 +35,29 @@ import {
 export const GITHUB_REPO_URL = 'https://github.com/2platemomo/momo';
 export const GITHUB_RELEASES_URL = 'https://github.com/2platemomo/momo/releases/latest';
 export const GITHUB_ORG_URL = 'https://github.com/2platemomo';
-export const APP_VERSION = '1.1.0';
+export const APP_VERSION = '1.2.0';
+
+const INSPECT_CACHE_TTL_MS = 5 * 60 * 1000;
+const INSPECT_CACHE_MAX = 50;
+const inspectCache = new Map<string, { at: number; info: MediaInfo }>();
+
+function readInspectCache(url: string): MediaInfo | null {
+  const hit = inspectCache.get(url);
+  if (!hit) return null;
+  if (Date.now() - hit.at > INSPECT_CACHE_TTL_MS) {
+    inspectCache.delete(url);
+    return null;
+  }
+  return hit.info;
+}
+
+function writeInspectCache(url: string, info: MediaInfo): void {
+  if (inspectCache.size >= INSPECT_CACHE_MAX) {
+    const oldestKey = inspectCache.keys().next().value;
+    if (oldestKey) inspectCache.delete(oldestKey);
+  }
+  inspectCache.set(url, { at: Date.now(), info });
+}
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -61,8 +83,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   defaultVideoQuality: '1080',
   defaultVideoContainer: 'mp4',
   defaultAudioFormat: 'mp3',
-  concurrentFragments: 8,
-  maxConcurrentDownloads: 3,
+  concurrentFragments: 16,
+  maxConcurrentDownloads: 4,
   useAria2cIfAvailable: true,
   embedThumbnail: true,
   embedMetadata: true,
@@ -276,6 +298,7 @@ export async function saveSettings(settings: AppSettings): Promise<AppSettings> 
     backendApiKey: (settings.backendApiKey ?? '').trim(),
   };
   writeLocal(STORAGE_KEYS.settings, normalized);
+  inspectCache.clear();
   return normalized;
 }
 
@@ -284,8 +307,14 @@ export async function inspectUrl(rawUrl: string): Promise<MediaInfo> {
   if (!checked.ok) {
     throw new Error(checked.error);
   }
+  const cached = readInspectCache(checked.url);
+  if (cached) {
+    return cached;
+  }
   if (isTauriRuntime()) {
-    return tauriInvoke<MediaInfo>('inspect_url', { url: checked.url });
+    const info = await tauriInvoke<MediaInfo>('inspect_url', { url: checked.url });
+    writeInspectCache(checked.url, info);
+    return info;
   }
 
   const settings = readCurrentSettingsSync();
@@ -293,12 +322,16 @@ export async function inspectUrl(rawUrl: string): Promise<MediaInfo> {
   // Android native standalone engine (on-device yt-dlp + FFmpeg + aria2c).
   if (isAndroidNative() && !hasConfiguredBackend(settings)) {
     const { json } = await MomoEngine.inspectUrl({ url: checked.url });
-    return parseYtDlpJsonToMediaInfo(checked.url, json);
+    const info = parseYtDlpJsonToMediaInfo(checked.url, json);
+    writeInspectCache(checked.url, info);
+    return info;
   }
 
   // Configured backend API (iOS, Web, or optional Android remote mode).
   if (hasConfiguredBackend(settings)) {
-    return inspectViaBackend(checked.url, settings);
+    const info = await inspectViaBackend(checked.url, settings);
+    writeInspectCache(checked.url, info);
+    return info;
   }
 
   // iOS requires a backend API URL — never pretend to download locally on iOS.

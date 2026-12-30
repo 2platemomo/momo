@@ -8,7 +8,7 @@ import {
   validateBackendApiUrl,
   validateSafeMediaUrl,
 } from '../src/lib/security';
-import { parseYtDlpJsonToMediaInfo, parseYtDlpProgressLine } from '../src/lib/mobile';
+import { isLikelyPlaylistUrl, parseYtDlpJsonToMediaInfo, parseYtDlpProgressLine } from '../src/lib/mobile';
 
 describe('mobile security validators', () => {
   it('blocks flag injection, credentials, control chars, and non-http schemes', () => {
@@ -104,5 +104,20 @@ describe('mobile yt-dlp parsers', () => {
       formats: [],
     });
     expect(info.thumbnail).toBeNull();
+  });
+
+  it('keeps video formats from generic/adult sites that omit vcodec', () => {
+    const info = parseYtDlpJsonToMediaInfo('https://example.com/clip/9', {
+      id: '9',
+      title: 'HLS Video',
+      extractor_key: 'Generic',
+      formats: [
+        { format_id: 'hls-1080', ext: 'mp4', height: 1080 },
+        { format_id: 'hls-480', ext: 'mp4', height: 480, vcodec: undefined },
+      ],
+    });
+    expect(info.videoFormats.map((f) => f.formatId)).toEqual(['best', 'height:1080', 'height:480']);
+    expect(isLikelyPlaylistUrl('https://youtube.com/watch?v=abc')).toBe(false);
+    expect(isLikelyPlaylistUrl('https://youtube.com/watch?v=abc&list=PL123')).toBe(true);
   });
 });

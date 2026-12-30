@@ -64,6 +64,19 @@ public class MomoEnginePlugin extends Plugin {
     private volatile boolean ffmpegReady = false;
     private volatile boolean aria2cReady = false;
 
+    @Override
+    public void load() {
+        super.load();
+        // Pre-warm embedded Python/yt-dlp/FFmpeg/aria2c immediately on app launch to cut first-search latency.
+        executor.execute(() -> {
+            try {
+                ensureInitialized();
+            } catch (Exception ignored) {
+                // Reported via engineStatus if initialization fails.
+            }
+        });
+    }
+
     private void ensureInitialized() throws YoutubeDLException {
         synchronized (initLock) {
             Context ctx = getContext().getApplicationContext();
@@ -138,17 +151,22 @@ public class MomoEnginePlugin extends Plugin {
 
     private String buildVideoSelector(String formatId) {
         if ("best".equals(formatId)) {
-            return "bestvideo+bestaudio/best";
+            return "bestvideo*+bestaudio/best";
         }
         if (formatId.startsWith("height:")) {
             String h = formatId.substring("height:".length());
-            return "bestvideo[height<=" + h + "]+bestaudio/best[height<=" + h + "]/best";
+            return "bestvideo*[height<=" + h + "]+bestaudio/best[height<=" + h + "]/bestvideo*+bestaudio/best";
         }
         if (formatId.startsWith("id:")) {
             String id = formatId.substring("id:".length());
-            return id + "+bestaudio/best";
+            return id + "+bestaudio/" + id + "/best";
         }
-        return "bestvideo+bestaudio/best";
+        return "bestvideo*+bestaudio/best";
+    }
+
+    private static boolean isLikelyPlaylistUrl(String url) {
+        String lower = url.toLowerCase();
+        return lower.contains("list=") || lower.contains("/playlist") || lower.contains("/channel/") || lower.contains("/@");
     }
 
     private JSObject buildStatusObject() {
@@ -178,7 +196,7 @@ public class MomoEnginePlugin extends Plugin {
         res.put("ytDlp", yt);
         res.put("ffmpeg", ff);
         res.put("aria2c", ar);
-        res.put("appVersion", "1.1.0");
+        res.put("appVersion", "1.2.0");
         res.put("platform", "android");
         return res;
     }
@@ -197,16 +215,32 @@ public class MomoEnginePlugin extends Plugin {
 
     @PluginMethod
     public void updateYtDlp(PluginCall call) {
+        String channelArg = call.getString("channel", "nightly");
         executor.execute(() -> {
             try {
                 ensureInitialized();
-                YoutubeDL.UpdateStatus status = YoutubeDL.getInstance().updateYoutubeDL(
-                        getContext().getApplicationContext(),
-                        YoutubeDL.UpdateChannel._STABLE
-                );
+                YoutubeDL.UpdateChannel primary = "stable".equalsIgnoreCase(channelArg)
+                        ? YoutubeDL.UpdateChannel._STABLE
+                        : YoutubeDL.UpdateChannel._NIGHTLY;
+                YoutubeDL.UpdateStatus status;
+                String label;
+                try {
+                    status = YoutubeDL.getInstance().updateYoutubeDL(getContext().getApplicationContext(), primary);
+                    label = primary == YoutubeDL.UpdateChannel._NIGHTLY ? "nightly" : "stable";
+                } catch (Exception firstErr) {
+                    if (primary == YoutubeDL.UpdateChannel._NIGHTLY) {
+                        status = YoutubeDL.getInstance().updateYoutubeDL(
+                                getContext().getApplicationContext(),
+                                YoutubeDL.UpdateChannel._STABLE
+                        );
+                        label = "stable";
+                    } else {
+                        throw firstErr;
+                    }
+                }
                 String msg = status == YoutubeDL.UpdateStatus.DONE
-                        ? "yt-dlp updated to latest stable release."
-                        : "yt-dlp is already up to date.";
+                        ? "yt-dlp updated to latest " + label + " release."
+                        : "yt-dlp (" + label + ") is already up to date.";
                 JSObject res = new JSObject();
                 res.put("message", msg);
                 call.resolve(res);
@@ -223,14 +257,19 @@ public class MomoEnginePlugin extends Plugin {
             call.reject("Enter a valid http:// or https:// URL without embedded credentials.");
             return;
         }
+        boolean playlist = isLikelyPlaylistUrl(safeUrl);
         executor.execute(() -> {
             try {
                 ensureInitialized();
                 YoutubeDLRequest req = new YoutubeDLRequest(safeUrl);
                 req.addOption("--dump-single-json");
                 req.addOption("--no-warnings");
-                req.addOption("--flat-playlist");
+                req.addOption("--no-check-formats");
+                req.addOption("--geo-bypass");
+                req.addOption("--socket-timeout", "12");
+                req.addOption("--extractor-retries", "2");
                 req.addOption("--skip-download");
+                req.addOption(playlist ? "--flat-playlist" : "--no-playlist");
                 YoutubeDLResponse resp = YoutubeDL.getInstance().execute(req, "inspect_" + System.currentTimeMillis(), null);
                 JSObject out = new JSObject();
                 out.put("json", resp.getOut());
@@ -292,46 +331,6 @@ public class MomoEnginePlugin extends Plugin {
                 return;
             }
 
-            YoutubeDLRequest req = new YoutubeDLRequest(url);
-            req.addOption("--newline");
-            req.addOption("--no-warnings");
-            req.addOption("--no-mtime");
-            req.addOption("--concurrent-fragments", String.valueOf(fragments));
-            req.addOption("--retries", "8");
-            req.addOption("--fragment-retries", "8");
-            req.addOption("--restrict-filenames");
-            req.addOption("-o", new File(workDir, "%(title).120s [%(id)s].%(ext)s").getAbsolutePath());
-
-            if (useAria2c && aria2cReady) {
-                req.addOption("--downloader", "libaria2c.so");
-                req.addOption("--external-downloader-args", "aria2c:-x 8 -s 8 -k 1M --summary-interval=1");
-            }
-
-            if ("audio".equals(kind)) {
-                String f = formatId.startsWith("id:") ? formatId.substring(3) : "bestaudio/best";
-                req.addOption("-f", f);
-                req.addOption("-x");
-                req.addOption("--audio-format", container);
-                req.addOption("--audio-quality", "0");
-            } else {
-                req.addOption("-f", buildVideoSelector(formatId));
-                req.addOption("--merge-output-format", container);
-            }
-
-            if (embedMetadata && ffmpegReady) {
-                req.addOption("--embed-metadata");
-            }
-            if (embedThumbnail && ffmpegReady &&
-                    (container.equals("mp4") || container.equals("mkv") || container.equals("mp3") || container.equals("m4a") || container.equals("flac") || container.equals("opus"))) {
-                req.addOption("--embed-thumbnail");
-            }
-            if (embedSubtitles && "video".equals(kind) && ffmpegReady) {
-                req.addOption("--write-auto-subs");
-                req.addOption("--write-subs");
-                req.addOption("--sub-langs", subtitleLang);
-                req.addOption("--embed-subs");
-            }
-
             Function3<Float, Long, String, Unit> callback = (progress, etaSeconds, line) -> {
                 float pct = progress != null ? Math.max(0f, Math.min(100f, progress)) : 0f;
                 String eta = (etaSeconds != null && etaSeconds >= 0) ? formatEta(etaSeconds) : null;
@@ -342,7 +341,22 @@ public class MomoEnginePlugin extends Plugin {
                 return Unit.INSTANCE;
             };
 
-            YoutubeDL.getInstance().execute(req, id, callback);
+            try {
+                YoutubeDLRequest req = buildDownloadRequest(
+                        url, workDir, kind, formatId, container, fragments,
+                        useAria2c && aria2cReady, embedThumbnail, embedMetadata, embedSubtitles, subtitleLang, false
+                );
+                YoutubeDL.getInstance().execute(req, id, callback);
+            } catch (YoutubeDL.CanceledException e) {
+                throw e;
+            } catch (Exception firstErr) {
+                // Retry once without aria2c and with universal best selector for HLS/403/generic/adult sites.
+                YoutubeDLRequest fallback = buildDownloadRequest(
+                        url, workDir, kind, "best", container, Math.min(8, fragments),
+                        false, false, embedMetadata, false, subtitleLang, true
+                );
+                YoutubeDL.getInstance().execute(fallback, id, callback);
+            }
 
             File produced = findLargestMediaFile(workDir);
             if (produced == null) {
@@ -360,6 +374,69 @@ public class MomoEnginePlugin extends Plugin {
         } finally {
             deleteRecursive(workDir);
         }
+    }
+
+    private YoutubeDLRequest buildDownloadRequest(
+            String url,
+            File workDir,
+            String kind,
+            String formatId,
+            String container,
+            int fragments,
+            boolean enableAria2c,
+            boolean embedThumbnail,
+            boolean embedMetadata,
+            boolean embedSubtitles,
+            String subtitleLang,
+            boolean relaxedFallback
+    ) {
+        YoutubeDLRequest req = new YoutubeDLRequest(url);
+        req.addOption("--newline");
+        req.addOption("--no-warnings");
+        req.addOption("--no-mtime");
+        req.addOption("--no-playlist");
+        req.addOption("--geo-bypass");
+        req.addOption("--socket-timeout", "20");
+        req.addOption("--buffer-size", "16M");
+        req.addOption("--http-chunk-size", "10M");
+        req.addOption("--concurrent-fragments", String.valueOf(fragments));
+        req.addOption("--retries", "10");
+        req.addOption("--fragment-retries", "10");
+        req.addOption("--restrict-filenames");
+        req.addOption("-o", new File(workDir, "%(title).120s [%(id)s].%(ext)s").getAbsolutePath());
+
+        if (enableAria2c) {
+            req.addOption("--downloader", "libaria2c.so");
+            req.addOption("--external-downloader-args", "aria2c:-x 8 -s 8 -k 1M --summary-interval=1");
+        }
+
+        if ("audio".equals(kind)) {
+            String f = formatId.startsWith("id:") ? formatId.substring(3) : "bestaudio/best";
+            req.addOption("-f", f);
+            req.addOption("-x");
+            req.addOption("--audio-format", container);
+            req.addOption("--audio-quality", "0");
+        } else {
+            req.addOption("-f", relaxedFallback ? "bestvideo*+bestaudio/best" : buildVideoSelector(formatId));
+            if (!relaxedFallback && ffmpegReady) {
+                req.addOption("--merge-output-format", container);
+            }
+        }
+
+        if (embedMetadata && ffmpegReady) {
+            req.addOption("--embed-metadata");
+        }
+        if (embedThumbnail && ffmpegReady &&
+                (container.equals("mp4") || container.equals("mkv") || container.equals("mp3") || container.equals("m4a") || container.equals("flac") || container.equals("opus"))) {
+            req.addOption("--embed-thumbnail");
+        }
+        if (embedSubtitles && "video".equals(kind) && ffmpegReady) {
+            req.addOption("--write-auto-subs");
+            req.addOption("--write-subs");
+            req.addOption("--sub-langs", subtitleLang);
+            req.addOption("--embed-subs");
+        }
+        return req;
     }
 
     private File findLargestMediaFile(File dir) {

@@ -73,6 +73,20 @@ export function isIosNative(): boolean {
   return isCapacitorNative() && Capacitor.getPlatform() === 'ios';
 }
 
+export function isLikelyPlaylistUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    return (
+      u.searchParams.has('list') ||
+      u.pathname.includes('/playlist') ||
+      u.pathname.includes('/channel/') ||
+      u.pathname.includes('/@')
+    );
+  } catch {
+    return false;
+  }
+}
+
 export interface ParsedProgress {
   progress: number;
   speed: string | null;
@@ -172,27 +186,35 @@ export function parseYtDlpJsonToMediaInfo(originalUrl: string, rawJson: string |
   const audioFormats: FormatOption[] = [];
 
   for (const f of json.formats ?? []) {
-    const vcodec = f.vcodec || 'none';
-    const acodec = f.acodec || 'none';
+    const rawVcodec = f.vcodec;
+    const rawAcodec = f.acodec;
+    const ext = (f.ext || 'mp4').toLowerCase();
+    const isVideoExt = ['mp4', 'webm', 'mkv', 'mov', 'flv', 'ts', 'm3u8'].includes(ext);
+    const hasHeight = typeof f.height === 'number' && f.height >= 144;
+    // Many non-YouTube / generic / adult sites omit vcodec or set it null.
+    const isVideo =
+      (rawVcodec && rawVcodec !== 'none') ||
+      hasHeight ||
+      ((rawVcodec == null || rawVcodec === 'unknown') && (!rawAcodec || rawAcodec === 'none') && isVideoExt);
+    const isAudioOnly = !isVideo && rawAcodec != null && rawAcodec !== 'none';
     const filesize =
       typeof f.filesize === 'number'
         ? f.filesize
         : typeof f.filesize_approx === 'number'
         ? f.filesize_approx
         : null;
-    const ext = f.ext || 'mp4';
 
-    if (vcodec !== 'none' && typeof f.height === 'number' && f.height >= 240) {
-      const h = Math.round(f.height);
+    if (isVideo && hasHeight) {
+      const h = Math.round(f.height!);
       const prev = heights.get(h);
       if (!prev || (filesize ?? 0) > (prev.size ?? 0)) {
         heights.set(h, {
           size: filesize,
           fps: typeof f.fps === 'number' ? f.fps : null,
-          vcodec,
+          vcodec: rawVcodec && rawVcodec !== 'none' ? rawVcodec : null,
         });
       }
-    } else if (acodec !== 'none' && vcodec === 'none') {
+    } else if (isAudioOnly) {
       const abr = typeof f.abr === 'number' ? f.abr : null;
       const id = f.format_id || 'bestaudio';
       audioFormats.push({
@@ -202,7 +224,7 @@ export function parseYtDlpJsonToMediaInfo(originalUrl: string, rawJson: string |
         kind: 'audio',
         abr,
         filesize,
-        acodec,
+        acodec: rawAcodec,
         note: f.format_note ?? null,
       });
     }
@@ -360,7 +382,7 @@ export async function testBackendHealth(settings: AppSettings): Promise<EngineSt
       name: 'aria2c',
       available: Boolean(data.aria2cAvailable),
     },
-    appVersion: '1.1.0',
+    appVersion: '1.2.0',
     platform: isIosNative() ? 'ios-remote-api' : 'remote-api',
   };
 }

@@ -22,6 +22,7 @@ import {
 import {
   formatBytes,
   formatDuration,
+  detectPlatformFromUrl,
   isActiveStatus,
   isValidHttpUrl,
   statusLabel,
@@ -120,6 +121,39 @@ export function DownloadView({
       setUrlError(err instanceof Error ? err.message : 'Could not inspect this URL.');
     } finally {
       setInspecting(false);
+    }
+  }
+
+  async function handleQuickBestDownload() {
+    const target = url.trim();
+    if (!isValidHttpUrl(target)) {
+      setUrlError('Enter a valid video URL starting with https:// or http://.');
+      urlInputRef.current?.focus();
+      return;
+    }
+    setStarting(true);
+    setUrlError(null);
+    try {
+      const platform = detectPlatformFromUrl(target);
+      const req: DownloadRequest = {
+        url: target,
+        title: `${platform} Video (Highest Quality)`,
+        platform,
+        kind: 'video',
+        formatId: 'best',
+        container: settings.defaultVideoContainer || 'mp4',
+        outputDir: settings.downloadDir,
+        embedThumbnail: settings.embedThumbnail,
+        embedMetadata: settings.embedMetadata,
+        embedSubtitles: settings.embedSubtitles,
+        subtitleLang: settings.subtitleLang || 'en',
+      };
+      await onStartDownload(req);
+      statusRegionRef.current?.focus?.();
+    } catch (err) {
+      setUrlError(err instanceof Error ? err.message : 'Could not start instant download.');
+    } finally {
+      setStarting(false);
     }
   }
 
@@ -294,20 +328,27 @@ export function DownloadView({
               </button>
               <button
                 type="submit"
-                className="btn-primary"
-                disabled={inspecting}
+                className="btn-secondary"
+                disabled={inspecting || starting}
               >
                 {inspecting ? (
                   <>
-                    <Loader2 size={16} className="animate-spin" aria-hidden="true" />
-                    <span>Inspecting</span>
+                    <Loader2 size={15} className="animate-spin" aria-hidden="true" />
+                    <span>Checking…</span>
                   </>
                 ) : (
-                  <>
-                    <Download size={16} aria-hidden="true" />
-                    <span>Inspect link</span>
-                  </>
+                  <span>Formats</span>
                 )}
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => void handleQuickBestDownload()}
+                disabled={starting}
+                title="Skip slow metadata check and download highest possible video quality immediately"
+              >
+                <Download size={16} aria-hidden="true" />
+                <span>{starting ? 'Starting…' : 'Best Now'}</span>
               </button>
             </div>
           </div>

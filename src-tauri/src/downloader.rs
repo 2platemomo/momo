@@ -73,25 +73,69 @@ impl DownloadManager {
             return Err("yt-dlp is not installed yet. Install yt-dlp (or run winget install yt-dlp.yt-dlp) and try again.".to_string());
         };
         let settings = self.settings.lock().await.clone();
+        let is_playlist_url = parsed.query_pairs().any(|(k, _)| k == "list")
+            || parsed.path().contains("/playlist")
+            || parsed.path().contains("/channel/")
+            || parsed.path().contains("/@");
 
-        let mut cmd = Command::new(yt_dlp);
+        let mut cmd = Command::new(&yt_dlp);
         cmd.arg("--dump-single-json")
             .arg("--no-warnings")
-            .arg("--flat-playlist")
+            .arg("--no-check-formats")
+            .arg("--geo-bypass")
+            .arg("--socket-timeout")
+            .arg("12")
+            .arg("--extractor-retries")
+            .arg("2")
             .arg("--skip-download");
+
+        if is_playlist_url {
+            cmd.arg("--flat-playlist");
+        } else {
+            cmd.arg("--no-playlist");
+        }
 
         if settings.cookies_from_browser != "none" && !settings.cookies_from_browser.is_empty() {
             cmd.arg("--cookies-from-browser")
                 .arg(&settings.cookies_from_browser);
         }
-        cmd.arg(parsed.as_str());
+        cmd.arg("--").arg(parsed.as_str());
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000);
 
-        let out = cmd
+        let mut out = cmd
             .output()
             .await
             .map_err(|e| format!("Failed to run yt-dlp: {e}"))?;
+
+        // Retry once with browser impersonation for Cloudflare/bot-gated sites.
+        if !out.status.success() {
+            let mut retry = Command::new(&yt_dlp);
+            retry
+                .arg("--dump-single-json")
+                .arg("--no-warnings")
+                .arg("--no-check-formats")
+                .arg("--geo-bypass")
+                .arg("--impersonate")
+                .arg("chrome")
+                .arg("--socket-timeout")
+                .arg("15")
+                .arg("--skip-download")
+                .arg(if is_playlist_url { "--flat-playlist" } else { "--no-playlist" });
+            if settings.cookies_from_browser != "none" && !settings.cookies_from_browser.is_empty() {
+                retry
+                    .arg("--cookies-from-browser")
+                    .arg(&settings.cookies_from_browser);
+            }
+            retry.arg("--").arg(parsed.as_str());
+            #[cfg(windows)]
+            retry.creation_flags(0x0800_0000);
+            if let Ok(r_out) = retry.output().await {
+                if r_out.status.success() {
+                    out = r_out;
+                }
+            }
+        }
 
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -210,6 +254,10 @@ impl DownloadManager {
         cmd.arg("--newline")
             .arg("--progress")
             .arg("--no-warnings")
+            .arg("--no-playlist")
+            .arg("--geo-bypass")
+            .arg("--socket-timeout")
+            .arg("20")
             .arg("--windows-filenames")
             .arg("--concurrent-fragments")
             .arg(settings.concurrent_fragments.clamp(1, 16).to_string())
@@ -288,7 +336,8 @@ impl DownloadManager {
                 .arg("--embed-subs");
         }
 
-        cmd.arg(&task.request.url)
+        cmd.arg("--")
+            .arg(&task.request.url)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -493,13 +542,13 @@ async fn kill_pid_tree(pid: u32) {
 
 pub fn build_video_selector(format_id: &str) -> String {
     if format_id == "best" {
-        "bestvideo+bestaudio/best".to_string()
+        "bestvideo*+bestaudio/best".to_string()
     } else if let Some(height) = format_id.strip_prefix("height:") {
-        format!("bestvideo[height<={height}]+bestaudio/best[height<={height}]/best")
+        format!("bestvideo*[height<={height}]+bestaudio/best[height<={height}]/bestvideo*+bestaudio/best")
     } else if let Some(id) = format_id.strip_prefix("id:") {
-        format!("{id}+bestaudio/best")
+        format!("{id}+bestaudio/{id}/best")
     } else {
-        "bestvideo+bestaudio/best".to_string()
+        "bestvideo*+bestaudio/best".to_string()
     }
 }
 
@@ -587,8 +636,8 @@ pub fn parse_media_info(original_url: &str, json: &Value) -> MediaInfo {
 
     if let Some(formats) = json.get("formats").and_then(Value::as_array) {
         for f in formats {
-            let vcodec = f.get("vcodec").and_then(Value::as_str).unwrap_or("none");
-            let acodec = f.get("acodec").and_then(Value::as_str).unwrap_or("none");
+            let raw_vcodec = f.get("vcodec").and_then(Value::as_str);
+            let raw_acodec = f.get("acodec").and_then(Value::as_str);
             let filesize = f
                 .get("filesize")
                 .or_else(|| f.get("filesize_approx"))
@@ -597,22 +646,30 @@ pub fn parse_media_info(original_url: &str, json: &Value) -> MediaInfo {
                 .get("ext")
                 .and_then(Value::as_str)
                 .unwrap_or("mp4")
-                .to_string();
+                .to_lowercase();
+            let height = f.get("height").and_then(Value::as_u64).map(|v| v as u32);
+            let is_video_ext = matches!(ext.as_str(), "mp4" | "webm" | "mkv" | "mov" | "flv" | "ts" | "m3u8");
+            // Many non-YouTube / generic / adult sites omit vcodec or leave it null.
+            let is_video = matches!(raw_vcodec, Some(v) if v != "none")
+                || height.map(|h| h >= 144).unwrap_or(false)
+                || (matches!(raw_vcodec, None | Some("unknown"))
+                    && matches!(raw_acodec, None | Some("none"))
+                    && is_video_ext);
+            let is_audio_only = !is_video && matches!(raw_acodec, Some(a) if a != "none");
 
-            if vcodec != "none" {
-                if let Some(h) = f.get("height").and_then(Value::as_u64).map(|v| v as u32) {
-                    if h >= 240 {
-                        let fps = f.get("fps").and_then(Value::as_f64);
-                        if let Some(existing) = heights.iter_mut().find(|entry| entry.0 == h) {
-                            if filesize.unwrap_or(0) > existing.1.unwrap_or(0) {
-                                *existing = (h, filesize, fps, Some(vcodec.to_string()));
-                            }
-                        } else {
-                            heights.push((h, filesize, fps, Some(vcodec.to_string())));
+            if is_video {
+                if let Some(h) = height.filter(|&h| h >= 144) {
+                    let fps = f.get("fps").and_then(Value::as_f64);
+                    let vcodec_opt = raw_vcodec.filter(|&v| v != "none").map(str::to_string);
+                    if let Some(existing) = heights.iter_mut().find(|entry| entry.0 == h) {
+                        if filesize.unwrap_or(0) > existing.1.unwrap_or(0) {
+                            *existing = (h, filesize, fps, vcodec_opt);
                         }
+                    } else {
+                        heights.push((h, filesize, fps, vcodec_opt));
                     }
                 }
-            } else if acodec != "none" {
+            } else if is_audio_only {
                 let abr = f.get("abr").and_then(Value::as_f64);
                 let id = f
                     .get("format_id")
@@ -633,7 +690,7 @@ pub fn parse_media_info(original_url: &str, json: &Value) -> MediaInfo {
                     abr,
                     filesize,
                     vcodec: None,
-                    acodec: Some(acodec.to_string()),
+                    acodec: raw_acodec.map(str::to_string),
                     note: f.get("format_note").and_then(Value::as_str).map(str::to_string),
                 });
             }
@@ -768,12 +825,29 @@ mod tests {
 
     #[test]
     fn builds_video_selectors() {
-        assert_eq!(build_video_selector("best"), "bestvideo+bestaudio/best");
+        assert_eq!(build_video_selector("best"), "bestvideo*+bestaudio/best");
         assert_eq!(
             build_video_selector("height:1080"),
-            "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
+            "bestvideo*[height<=1080]+bestaudio/best[height<=1080]/bestvideo*+bestaudio/best"
         );
-        assert_eq!(build_video_selector("id:137"), "137+bestaudio/best");
+        assert_eq!(build_video_selector("id:137"), "137+bestaudio/137/best");
+    }
+
+    #[test]
+    fn handles_generic_sites_without_vcodec_field() {
+        let sample = serde_json::json!({
+            "id": "clip9",
+            "title": "Generic HLS Clip",
+            "extractor_key": "Generic",
+            "formats": [
+                {"format_id": "hls-1080", "ext": "mp4", "height": 1080},
+                {"format_id": "hls-720", "ext": "mp4", "height": 720, "vcodec": null}
+            ]
+        });
+        let info = parse_media_info("https://example.com/watch/clip9", &sample);
+        assert_eq!(info.video_formats.len(), 3);
+        assert_eq!(info.video_formats[1].label, "1080p HD");
+        assert_eq!(info.video_formats[2].label, "720p");
     }
 
     #[test]
