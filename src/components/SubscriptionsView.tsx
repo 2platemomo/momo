@@ -57,7 +57,7 @@ export function SubscriptionsView({
     <section aria-labelledby="feeds-heading" className="space-y-6 pt-2">
       <div className="space-y-1.5">
         <p className="mono-label" style={{ color: 'var(--accent)' }}>
-          04 / Channel Feeds
+          03 / Channel Feeds
         </p>
         <h1
           id="feeds-heading"

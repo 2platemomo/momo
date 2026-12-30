@@ -49,7 +49,7 @@ export function LibraryView({
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div className="space-y-1.5">
           <p className="mono-label" style={{ color: 'var(--accent)' }}>
-            03 / Local Library
+            02 / Local Library
           </p>
           <h1
             id="library-heading"

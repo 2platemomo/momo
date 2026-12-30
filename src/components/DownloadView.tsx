@@ -3,10 +3,8 @@ import {
   ClipboardPaste,
   Copy,
   Download,
-  ExternalLink,
   Film,
   FolderOpen,
-  Gamepad2,
   Link2,
   Loader2,
   Music,
@@ -14,10 +12,8 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { MOMO_GAMES } from '../data/games';
 import {
   isTauriRuntime,
-  openExternalUrl,
   openPath,
   readClipboardText,
   revealInFolder,
@@ -50,7 +46,6 @@ interface DownloadViewProps {
   onRemove: (id: string) => Promise<void>;
   onClearFinished: () => Promise<void>;
   onOpenSettings: () => void;
-  onOpenGames: () => void;
 }
 
 const VIDEO_CONTAINERS = ['mp4', 'mkv', 'webm'] as const;
@@ -68,7 +63,6 @@ export function DownloadView({
   onRemove,
   onClearFinished,
   onOpenSettings,
-  onOpenGames,
 }: DownloadViewProps) {
   const [url, setUrl] = useState('');
   const [urlError, setUrlError] = useState<string | null>(null);
@@ -206,43 +200,18 @@ export function DownloadView({
 
           <div
             className="flex flex-wrap items-center gap-2"
-            aria-label="Engine readiness"
+            aria-label="Download settings summary"
           >
-            <span className="status-chip" data-tone={inDesktop && engine?.ytDlp.available ? 'ok' : 'neutral'}>
-              yt-dlp {inDesktop ? (engine?.ytDlp.available ? 'Ready' : 'Missing') : 'Preview'}
-            </span>
-            <span className="status-chip" data-tone={inDesktop && engine?.ffmpeg.available ? 'ok' : 'neutral'}>
-              FFmpeg {inDesktop ? (engine?.ffmpeg.available ? 'Ready' : 'Missing') : 'Preview'}
-            </span>
+            {inDesktop && engine && (
+              <span className="status-chip" data-tone={engine.ytDlp.available && engine.ffmpeg.available ? 'ok' : 'warn'}>
+                {engine.ytDlp.available && engine.ffmpeg.available ? 'Ready' : 'Setup required'}
+              </span>
+            )}
             <span className="status-chip" data-tone="neutral">
               {settings.concurrentFragments}x parallel
             </span>
           </div>
         </div>
-
-        {!inDesktop && (
-          <div
-            role="note"
-            className="surface-panel px-4 py-3 text-sm"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: '10px',
-              borderColor: 'var(--border-strong)',
-            }}
-          >
-            <span style={{ color: 'var(--ink-secondary)' }}>
-              <strong style={{ color: 'var(--ink)' }}>Browser Preview Mode.</strong> Interface
-              inspection and simulated queue run locally here; real downloads execute inside the
-              Rust desktop app (<code className="font-mono text-xs">npm run tauri dev</code>).
-            </span>
-            <button type="button" className="btn-secondary" onClick={onOpenSettings}>
-              Engine setup
-            </button>
-          </div>
-        )}
 
         {/* Primary URL command bar */}
         <form onSubmit={handleInspect} noValidate className="space-y-2">
@@ -338,7 +307,7 @@ export function DownloadView({
               </p>
             ) : (
               <p id="momo-url-hint" className="text-xs" style={{ color: 'var(--ink-muted)' }}>
-                Supports YouTube, Instagram, TikTok, X, Reddit, Vimeo, SoundCloud, Bilibili, and 1000+ sites via yt-dlp. Press{' '}
+                YouTube, Instagram, TikTok, X, Reddit, Vimeo, SoundCloud, and 1000+ sites. Press{' '}
                 <kbd className="font-mono">Ctrl+K</kbd> to focus.
               </p>
             )}
@@ -419,11 +388,6 @@ export function DownloadView({
                     {inspected.isPlaylist && (
                       <span className="status-chip" data-tone="neutral">
                         Playlist · {inspected.entries.length} items
-                      </span>
-                    )}
-                    {!inDesktop && (
-                      <span className="status-chip" data-tone="warn">
-                        Illustrative formats
                       </span>
                     )}
                   </div>
@@ -796,59 +760,6 @@ export function DownloadView({
             })}
           </div>
         )}
-      </section>
-
-      {/* Featured 2platemomo Games Hub Strip */}
-      <section aria-labelledby="front-games-heading" className="space-y-3 pt-2">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2
-            id="front-games-heading"
-            className="mono-label flex items-center gap-2"
-            style={{ color: 'var(--ink-secondary)' }}
-          >
-            <Gamepad2 size={14} style={{ color: 'var(--accent)' }} aria-hidden="true" />
-            <span>2platemomo games ({MOMO_GAMES.length})</span>
-          </h2>
-          <button type="button" className="btn-secondary" onClick={onOpenGames}>
-            View all games
-          </button>
-        </div>
-
-        <div
-          className="grid gap-3"
-          style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))' }}
-        >
-          {MOMO_GAMES.slice(0, 4).map((game) => (
-            <article key={game.id} className="surface-panel p-3.5 space-y-2.5">
-              <div className="space-y-0.5">
-                <p className="font-medium text-sm">{game.name}</p>
-                <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>
-                  {game.tagline}
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  style={{ minHeight: '30px', padding: '0 10px', fontSize: '12px' }}
-                  onClick={() => void openExternalUrl(game.webUrl)}
-                >
-                  <ExternalLink size={12} aria-hidden="true" />
-                  <span>Play</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn-ghost"
-                  style={{ minHeight: '30px', padding: '0 8px', fontSize: '12px' }}
-                  onClick={() => void openExternalUrl(game.apkReleaseUrl)}
-                >
-                  <Download size={12} aria-hidden="true" />
-                  <span>APK</span>
-                </button>
-              </div>
-            </article>
-          ))}
-        </div>
       </section>
     </div>
   );

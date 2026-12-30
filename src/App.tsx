@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import { DownloadView } from './components/DownloadView';
-import { GamesView } from './components/GamesView';
 import { Header } from './components/Header';
 import { LibraryView } from './components/LibraryView';
 import { SettingsView } from './components/SettingsView';
@@ -119,10 +118,9 @@ export function App() {
         window.setTimeout(() => urlInputRef.current?.focus(), 0);
       } else if (e.altKey) {
         if (e.key === '1') setView('download');
-        else if (e.key === '2') setView('games');
-        else if (e.key === '3') setView('library');
-        else if (e.key === '4') setView('feeds');
-        else if (e.key === '5') setView('settings');
+        else if (e.key === '2') setView('library');
+        else if (e.key === '3') setView('feeds');
+        else if (e.key === '4') setView('settings');
       }
     }
     window.addEventListener('keydown', onKeyDown);
@@ -200,11 +198,8 @@ export function App() {
               setQueue((prev) => prev.filter((t) => isActiveStatus(t.status)));
             }}
             onOpenSettings={() => setView('settings')}
-            onOpenGames={() => setView('games')}
           />
         )}
-
-        {view === 'games' && <GamesView />}
 
         {view === 'library' && (
           <LibraryView
@@ -270,7 +265,7 @@ export function App() {
           </button>
         </span>
         <div className="flex items-center gap-4">
-          <span>Rust · Tauri v2 · yt-dlp · FFmpeg</span>
+          <span>Free & Open Source</span>
           <button
             type="button"
             className="underline underline-offset-2"

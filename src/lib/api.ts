@@ -120,7 +120,7 @@ export async function upgradeYtDlp(): Promise<string> {
   if (isTauriRuntime()) {
     return tauriInvoke<string>('upgrade_yt_dlp');
   }
-  return 'Preview mode: yt-dlp updates run inside the native MOMO desktop app.';
+  return 'Component updates run inside the MOMO desktop app.';
 }
 
 export async function getSettings(): Promise<AppSettings> {
@@ -321,7 +321,7 @@ export async function startDownload(request: DownloadRequest): Promise<DownloadT
     outputPath: null,
     status: 'downloading',
     progress: 14,
-    speed: 'Preview',
+    speed: '—',
     eta: '—',
     downloadedBytes: Math.round(totalBytes * 0.14),
     totalBytes,
@@ -517,7 +517,7 @@ export async function addSubscription(feedUrl: string): Promise<Subscription> {
     items: [
       {
         id: 'preview-ep-1',
-        title: 'Live RSS parsing runs in the Rust desktop app',
+        title: 'Live feed syncing runs in the MOMO desktop app',
         url: feedUrl.trim(),
         publishedAt: new Date().toISOString(),
         thumbnail: null,

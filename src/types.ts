@@ -137,4 +137,4 @@ export interface EngineStatus {
   platform: string;
 }
 
-export type AppView = 'download' | 'games' | 'library' | 'feeds' | 'settings';
+export type AppView = 'download' | 'library' | 'feeds' | 'settings';

@@ -56,7 +56,7 @@ export function SettingsView({
     <section aria-labelledby="settings-heading" className="space-y-6 pt-2">
       <div className="space-y-1.5">
         <p className="mono-label" style={{ color: 'var(--accent)' }}>
-          05 / Preferences & Engine
+          04 / Preferences & Engine
         </p>
         <h1
           id="settings-heading"
@@ -200,7 +200,7 @@ export function SettingsView({
               onChange={(e) => update('useAria2cIfAvailable', e.target.checked)}
               style={{ accentColor: 'var(--accent)', width: '15px', height: '15px' }}
             />
-            <span>Use aria2c multi-connection acceleration when installed</span>
+            <span>Multi-connection speed boost (when available)</span>
           </label>
         </div>
 
@@ -252,7 +252,7 @@ export function SettingsView({
           <div className="surface-panel p-5 space-y-4">
             <div className="flex items-center justify-between gap-2">
               <h2 className="mono-label" style={{ color: 'var(--ink-secondary)' }}>
-                Local engine binaries
+                Download components
               </h2>
               <button
                 type="button"
@@ -261,29 +261,29 @@ export function SettingsView({
                 disabled={upgrading}
               >
                 <RefreshCw size={13} className={upgrading ? 'animate-spin' : ''} aria-hidden="true" />
-                <span>{upgrading ? 'Updating…' : 'Update yt-dlp'}</span>
+                <span>{upgrading ? 'Updating…' : 'Check updates'}</span>
               </button>
             </div>
 
             <div className="space-y-2 text-sm">
               {[engine?.ytDlp, engine?.ffmpeg, engine?.aria2c].map((bin, idx) => {
-                const name = bin?.name ?? ['yt-dlp', 'ffmpeg', 'aria2c'][idx];
+                const label = ['Downloader Core', 'Media Processor', 'Speed Accelerator'][idx];
                 const ok = Boolean(bin?.available);
                 return (
                   <div
-                    key={name}
+                    key={label}
                     className="flex items-center justify-between gap-3 py-1.5"
                     style={{ borderBottom: idx < 2 ? '1px solid var(--border)' : 0 }}
                   >
-                    <span className="font-mono text-xs">{name}</span>
+                    <span className="text-sm">{label}</span>
                     <div className="flex items-center gap-2 min-w-0">
                       {bin?.version && (
-                        <span className="text-xs truncate max-w-[160px]" style={{ color: 'var(--ink-muted)' }}>
+                        <span className="text-xs font-mono truncate max-w-[160px]" style={{ color: 'var(--ink-muted)' }}>
                           {bin.version}
                         </span>
                       )}
                       <span className="status-chip" data-tone={ok ? 'ok' : 'neutral'}>
-                        {ok ? 'Installed' : inDesktop ? 'Missing' : 'Desktop only'}
+                        {ok ? 'Ready' : inDesktop ? 'Missing' : 'App only'}
                       </span>
                     </div>
                   </div>
@@ -318,7 +318,7 @@ export function SettingsView({
               </button>
             </p>
             <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>
-              Free, open-source Rust + Tauri v2 architecture inspired by nexmoe/VidBee. MIT License.
+              Fast, free, open-source video and audio downloader. MIT License.
             </p>
           </div>
         </div>

@@ -12,10 +12,9 @@ interface HeaderProps {
 
 const NAV_ITEMS: { id: AppView; index: string; label: string }[] = [
   { id: 'download', index: '01', label: 'Download' },
-  { id: 'games', index: '02', label: 'Games' },
-  { id: 'library', index: '03', label: 'Library' },
-  { id: 'feeds', index: '04', label: 'Feeds' },
-  { id: 'settings', index: '05', label: 'Settings' },
+  { id: 'library', index: '02', label: 'Library' },
+  { id: 'feeds', index: '03', label: 'Feeds' },
+  { id: 'settings', index: '04', label: 'Settings' },
 ];
 
 export function Header({
