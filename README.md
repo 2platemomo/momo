@@ -7,7 +7,7 @@
 **Free, superfast, open-source universal video & audio downloader.**  
 Powered by Rust, Tauri v2, `yt-dlp`, and `FFmpeg` — built by **[2platemomo](https://github.com/2platemomo)**.
 
-[![Live App](https://img.shields.io/badge/Web%20App-momo--a5f.pages.dev-C83226?style=for-the-badge)](https://momo-a5f.pages.dev)
+[![Live App](https://img.shields.io/badge/Web%20App-momodl.pages.dev-C83226?style=for-the-badge)](https://momodl.pages.dev)
 [![Releases](https://img.shields.io/badge/Releases-Download-111110?style=for-the-badge)](https://github.com/2platemomo/momo/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F5F3EE?style=for-the-badge&labelColor=111110)](./LICENSE)
 [![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-111110?style=for-the-badge&logo=rust&logoColor=white)](./src-tauri)
@@ -36,7 +36,7 @@ Most video downloaders are bloated, slow, ad-ridden, or wrapped in heavy Electro
 
 ## Links
 
-- **Web App:** [https://momo-a5f.pages.dev](https://momo-a5f.pages.dev)
+- **Web App:** [https://momodl.pages.dev](https://momodl.pages.dev)
 - **Windows Installer (`.exe` / `.msi`):** [Latest Release v1.0.0](https://github.com/2platemomo/momo/releases/tag/v1.0.0)
 - **Source & Issues:** [https://github.com/2platemomo/momo](https://github.com/2platemomo/momo)
 
