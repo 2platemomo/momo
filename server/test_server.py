@@ -69,6 +69,35 @@ class BackendSecurityTests(unittest.TestCase):
         self.assertFalse(main.verify_file_token(jid, expired))
         self.assertFalse(main.verify_file_token(jid, "bad"))
 
+    def test_youtube_fast_and_friendly_errors(self):
+        self.assertTrue(main._is_youtube_host("https://youtu.be/abc"))
+        self.assertFalse(main._is_youtube_host("https://youtube.com.evil.example/abc"))
+        good = {
+            "formats": [
+                {"url": "https://cdn.example/v", "height": 1080, "vcodec": "avc1"},
+                {"url": "https://cdn.example/a", "acodec": "aac"},
+            ]
+        }
+        self.assertTrue(main._youtube_fast_usable(good))
+        low = {
+            "formats": [
+                {"url": "https://cdn.example/v", "height": 360, "vcodec": "avc1"},
+                {"url": "https://cdn.example/a", "acodec": "aac"},
+            ]
+        }
+        self.assertFalse(main._youtube_fast_usable(low))
+        self.assertIn("403", main._friendly_inspect_error("ERROR: HTTP Error 403: Forbidden"))
+        self.assertIn("login", main._friendly_inspect_error("ERROR: Sign in; login required"))
+        self.assertIn("web page", main._friendly_inspect_error("ERROR: Failed to parse JSON <html>"))
+
+    def test_safe_redirect_blocks_private_target(self):
+        import urllib.request
+
+        handler = main._SafeRedirectHandler()
+        req = urllib.request.Request("https://example.com/feed.xml")
+        with self.assertRaises(ValueError):
+            handler.redirect_request(req, None, 302, "Found", {}, "http://127.0.0.1/secret")
+
 
 if __name__ == "__main__":
     unittest.main()

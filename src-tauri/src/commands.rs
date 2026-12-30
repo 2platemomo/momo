@@ -118,26 +118,41 @@ pub async fn upgrade_yt_dlp() -> Result<String, String> {
     update_yt_dlp().await
 }
 
+fn validate_local_path(raw: &str) -> Result<String, String> {
+    if raw.trim().is_empty()
+        || raw.starts_with('-')
+        || raw.chars().any(|c| (c as u32) < 0x20 || c as u32 == 0x7F)
+    {
+        return Err("Invalid local path.".to_string());
+    }
+    let path = std::path::Path::new(raw);
+    if !path.exists() {
+        return Err("File or folder no longer exists.".to_string());
+    }
+    Ok(raw.to_string())
+}
+
 #[tauri::command]
 pub async fn open_path(path: String) -> Result<(), String> {
+    let safe_path = validate_local_path(&path)?;
     #[cfg(windows)]
     {
         Command::new("explorer")
-            .arg(&path)
+            .arg(&safe_path)
             .spawn()
             .map_err(|e| format!("Could not open path: {e}"))?;
     }
     #[cfg(target_os = "macos")]
     {
         Command::new("open")
-            .arg(&path)
+            .arg(&safe_path)
             .spawn()
             .map_err(|e| format!("Could not open path: {e}"))?;
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         Command::new("xdg-open")
-            .arg(&path)
+            .arg(&safe_path)
             .spawn()
             .map_err(|e| format!("Could not open path: {e}"))?;
     }
@@ -146,26 +161,27 @@ pub async fn open_path(path: String) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn reveal_in_folder(path: String) -> Result<(), String> {
+    let safe_path = validate_local_path(&path)?;
     #[cfg(windows)]
     {
         Command::new("explorer")
-            .args(["/select,", &path])
+            .args(["/select,", &safe_path])
             .spawn()
             .map_err(|e| format!("Could not reveal file: {e}"))?;
     }
     #[cfg(target_os = "macos")]
     {
         Command::new("open")
-            .args(["-R", &path])
+            .args(["-R", &safe_path])
             .spawn()
             .map_err(|e| format!("Could not reveal file: {e}"))?;
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let parent = std::path::Path::new(&path)
+        let parent = std::path::Path::new(&safe_path)
             .parent()
             .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or(path);
+            .unwrap_or(safe_path);
         Command::new("xdg-open")
             .arg(parent)
             .spawn()

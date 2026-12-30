@@ -23,7 +23,6 @@ import com.yausername.ffmpeg.FFmpeg;
 import com.yausername.youtubedl_android.YoutubeDL;
 import com.yausername.youtubedl_android.YoutubeDLException;
 import com.yausername.youtubedl_android.YoutubeDLRequest;
-import com.yausername.youtubedl_android.YoutubeDLResponse;
 
 import java.io.BufferedInputStream;
 import java.io.File;
@@ -73,6 +72,8 @@ public class MomoEnginePlugin extends Plugin {
             new HashSet<>(Arrays.asList("mp3", "m4a", "flac", "opus", "wav"));
 
     private final ExecutorService executor = Executors.newCachedThreadPool();
+    private final ConcurrentHashMap<String, DirectMp4> transfers = new ConcurrentHashMap<>();
+    private final WarmEngine warm = new WarmEngine(executor);
     private final Object initLock = new Object();
     private final Object updateLock = new Object();
     private final ConcurrentHashMap<String, String> activeProcessIds = new ConcurrentHashMap<>();
@@ -88,10 +89,21 @@ public class MomoEnginePlugin extends Plugin {
         executor.execute(() -> {
             try {
                 ensureInitialized();
+                warm.prepare(getContext());
                 autoUpdateIfDue();
             } catch (Exception ignored) {
             }
         });
+    }
+
+    @Override protected void handleOnDestroy() {
+        warm.close();
+        super.handleOnDestroy();
+    }
+
+    @Override protected void handleOnResume() {
+        super.handleOnResume();
+        if (ytDlpReady) warm.prepare(getContext());
     }
 
     private void ensureInitialized() throws YoutubeDLException {
@@ -99,6 +111,7 @@ public class MomoEnginePlugin extends Plugin {
             Context ctx = getContext().getApplicationContext();
             if (!ytDlpReady) {
                 YoutubeDL.getInstance().init(ctx);
+                warm.snapshot(ctx);
                 ytDlpReady = true;
             }
             if (!ffmpegReady) {
@@ -153,6 +166,10 @@ public class MomoEnginePlugin extends Plugin {
             } else {
                 throw firstErr;
             }
+        }
+        if (status == YoutubeDL.UpdateStatus.DONE) {
+            warm.snapshot(ctx);
+            warm.prepare(ctx);
         }
         return status == YoutubeDL.UpdateStatus.DONE
                 ? "yt-dlp updated to latest " + label + " release."
@@ -305,6 +322,125 @@ public class MomoEnginePlugin extends Plugin {
         });
     }
 
+    // Materialize cached metadata in private storage only while yt-dlp needs it.
+    private final android.util.LruCache<String, String> inspections = new android.util.LruCache<String, String>(4 * 1024 * 1024) {
+        @Override protected int sizeOf(String key, String value) {
+            return 2 * (key.length() + value.length());
+        }
+    };
+
+    private void remember(String url, String json) {
+        try {
+            org.json.JSONObject info = new org.json.JSONObject(json);
+            org.json.JSONArray formats = info.optJSONArray("formats");
+            if (formats == null || formats.length() == 0 || info.optBoolean("is_live")
+                    || !"video".equals(info.optString("_type", "video"))) return;
+            String value = android.os.SystemClock.elapsedRealtime() + "\n" + json;
+            inspections.put(url, value);
+            String canonical = validateHttpUrl(info.optString("webpage_url"));
+            if (canonical != null && !canonical.equals(url)) inspections.put(canonical, value);
+        } catch (Exception ignored) {
+            // Cache failures must not block inspection.
+        }
+    }
+
+    private File preparedInfo(String url) {
+        File file = null;
+        try {
+            String value = inspections.get(url);
+            if (value == null) return null;
+            int split = value.indexOf('\n');
+            if (android.os.SystemClock.elapsedRealtime() - Long.parseLong(value.substring(0, split)) > 300_000) {
+                inspections.remove(url);
+                return null;
+            }
+            file = File.createTempFile("momo-", ".info.json", getContext().getCacheDir());
+            try (FileOutputStream stream = new FileOutputStream(file)) {
+                stream.write(value.substring(split + 1).getBytes(StandardCharsets.UTF_8));
+            }
+            return file;
+        } catch (Exception ignored) {
+            if (file != null) file.delete();
+            return null;
+        }
+    }
+
+    private String inspectStream(String page, String media, String referer, String ua, String title) throws Exception {
+        ensureInitialized();
+        if (!PlayerWindow.safe(media) || !PlayerWindow.safe(referer)) throw new IllegalArgumentException("Unsafe video URL");
+        YoutubeDLRequest req = new YoutubeDLRequest(media);
+        req.addOption("--dump-single-json");
+        req.addOption("--no-playlist");
+        req.addOption("--no-warnings");
+        req.addOption("--no-check-formats");
+        req.addOption("--socket-timeout", "9");
+        req.addOption("--extractor-retries", "1");
+        req.addOption("--referer", referer);
+        req.addOption("--user-agent", ua);
+        String raw = warm.execute(getContext(), req, "stream_" + java.util.UUID.randomUUID(), null);
+        org.json.JSONObject data = new org.json.JSONObject(raw);
+        if (data.optJSONArray("formats") == null || data.getJSONArray("formats").length() == 0)
+            throw new IllegalStateException("No public video formats found.");
+        data.put("webpage_url", page);
+        data.put("original_url", page);
+        if (title != null && !title.trim().isEmpty()) data.put("title", title);
+        return data.toString();
+    }
+
+    private String inspectMedia(String url, boolean playlist) throws Exception {
+        ensureInitialized();
+        warm.prepare(getContext());
+        if (!playlist && PlayerSources.supports(url)) {
+            try {
+                String direct = PlayerSources.inspect(url);
+                if (direct != null) return direct;
+            } catch (PlayerSources.BrowserNeeded e) {
+                throw new IllegalStateException("Interactive page. Tap Open player, then play the video.");
+            } catch (Exception ignored) {
+                // Fall through to the full extractor for nonstandard pages.
+            }
+        }
+        if (!playlist && YoutubeFast.supports(url)) {
+            try {
+                YoutubeDLRequest quick = inspectRequest(url, false);
+                quick.addOption("--extractor-args", "youtube:player_skip=initial_data,js");
+                String candidate = warm.execute(getContext(), quick, "quick_" + java.util.UUID.randomUUID(), null);
+                if (YoutubeFast.usable(candidate)) return candidate;
+            } catch (Exception ignored) {
+                // Fall back to full player processing if this video needs it.
+            }
+        }
+        YoutubeDLRequest req = inspectRequest(url, playlist);
+        try {
+            return warm.execute(getContext(), req, "inspect_" + java.util.UUID.randomUUID(), null);
+        } catch (YoutubeDLException e) {
+            if (!playlist && PublicManifest.endpoint(url) != null) {
+                try {
+                    String[] source = PublicManifest.lookup(url);
+                    if (source != null) return inspectStream(url, source[0], url, PlayerSources.UA, source[1]);
+                } catch (Exception ignored) { /* Keep the primary error. */ }
+            }
+            if (!PlayerSources.supports(url) || !String.valueOf(e.getMessage()).contains("Failed to parse JSON")) throw e;
+            req.addOption("--force-generic-extractor");
+            return YoutubeDL.getInstance().execute(req, "generic_" + java.util.UUID.randomUUID(), null).getOut();
+        }
+    }
+
+    private static YoutubeDLRequest inspectRequest(String url, boolean playlist) {
+        YoutubeDLRequest req = new YoutubeDLRequest(url);
+        req.addOption("--dump-single-json");
+        req.addOption("--no-warnings");
+        req.addOption("--no-check-formats");
+        req.addOption("--geo-bypass");
+        boolean alreadyTried = !playlist && PlayerSources.supports(url);
+        req.addOption("--socket-timeout", alreadyTried ? "7" : "10");
+        req.addOption("--extractor-retries", alreadyTried ? "0" : "1");
+        req.addOption("--retries", alreadyTried ? "1" : "2");
+        req.addOption("--skip-download");
+        req.addOption(playlist ? "--flat-playlist" : "--no-playlist");
+        return req;
+    }
+
     @PluginMethod
     public void inspectUrl(PluginCall call) {
         String safeUrl = validateHttpUrl(call.getString("url"));
@@ -312,25 +448,48 @@ public class MomoEnginePlugin extends Plugin {
             call.reject("Enter a valid http:// or https:// URL without embedded credentials.");
             return;
         }
+        if (Boolean.TRUE.equals(call.getBoolean("browser", false))) {
+            if (!PlayerWindow.safe(safeUrl)) {
+                call.reject("Open player requires a public HTTPS link.");
+                return;
+            }
+            getActivity().runOnUiThread(() -> PlayerWindow.show(getActivity(), safeUrl, new PlayerWindow.Result() {
+                @Override public void closed() { call.reject("Player closed."); }
+                @Override public void selected(String media, String ref, String ua, String title) {
+                    executor.execute(() -> {
+                        try {
+                            String json = inspectStream(safeUrl, media, ref, ua, title);
+                            remember(safeUrl, json);
+                            JSObject result = new JSObject();
+                            result.put("json", json);
+                            call.resolve(result);
+                        } catch (Exception e) {
+                            call.reject("No downloadable public stream found. Try another source.");
+                        }
+                    });
+                }
+            }));
+            return;
+        }
         boolean playlist = isLikelyPlaylistUrl(safeUrl);
         executor.execute(() -> {
             try {
-                ensureInitialized();
-                YoutubeDLRequest req = new YoutubeDLRequest(safeUrl);
-                req.addOption("--dump-single-json");
-                req.addOption("--no-warnings");
-                req.addOption("--no-check-formats");
-                req.addOption("--geo-bypass");
-                req.addOption("--socket-timeout", "15");
-                req.addOption("--extractor-retries", "3");
-                req.addOption("--skip-download");
-                req.addOption(playlist ? "--flat-playlist" : "--no-playlist");
-                YoutubeDLResponse resp = YoutubeDL.getInstance().execute(req, "inspect_" + System.currentTimeMillis(), null);
+                String json = inspectMedia(safeUrl, playlist);
+                if (!playlist) remember(safeUrl, json);
                 JSObject out = new JSObject();
-                out.put("json", resp.getOut());
+                out.put("json", json);
                 call.resolve(out);
             } catch (Exception e) {
-                call.reject("Could not inspect URL: " + safeMessage(e));
+                String detail = String.valueOf(e.getMessage());
+                if (detail.contains("403 Forbidden") || detail.contains("HTTP Error 403")) {
+                    call.reject("The site denied access (403). Check whether the link opens in your browser.");
+                } else if (detail.contains("logged-in") || detail.contains("login required") || detail.contains("--cookies-from-browser")) {
+                    call.reject("The site requires access or login. Only public videos can be inspected.");
+                } else if (detail.contains("Failed to parse JSON") && detail.contains("<")) {
+                    call.reject("The site returned a web page instead of video details. Check the link or try again later.");
+                } else {
+                    call.reject("Could not inspect URL: " + safeMessage(e));
+                }
             }
         });
     }
@@ -357,6 +516,7 @@ public class MomoEnginePlugin extends Plugin {
         started.put("outputDir", "video".equals(kind) ? "Movies/MOMO" : "Downloads/MOMO");
         call.resolve(started);
 
+        activeProcessIds.put(id, sanitizeId(id));
         executor.execute(() -> runDownload(
                 id, safeUrl, kind, formatId, container,
                 fragments, embedMetadata, embedSubtitles, subtitleLang
@@ -367,6 +527,31 @@ public class MomoEnginePlugin extends Plugin {
         File ext = getContext().getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
         if (ext != null) return new File(ext, "momo-tmp");
         return new File(getContext().getFilesDir(), "momo-tmp");
+    }
+
+    private File tryDirect(String id, String url, String format, File workDir) throws Exception {
+        String entry = inspections.get(url);
+        if (entry == null || !entry.contains("\"momo_progressive\":true")) return null;
+        DirectMp4 transfer = new DirectMp4();
+        transfers.put(id, transfer);
+        try {
+            org.json.JSONObject data = new org.json.JSONObject(entry.substring(entry.indexOf('\n') + 1));
+            return transfer.fetch(data, format, workDir, new DirectMp4.Listener() {
+                @Override public boolean cancelled() { return !activeProcessIds.containsKey(id); }
+                @Override public void progress(long bytes, long total, long rate) {
+                    String speed = rate == 0 ? null : rate > 1048576
+                        ? String.format(Locale.ROOT, "%.2f MiB/s", rate / 1048576d)
+                        : String.format(Locale.ROOT, "%.1f KiB/s", rate / 1024d);
+                    emitProgress(id, "downloading", bytes * 100f / total, speed,
+                        rate == 0 ? null : formatEta((total - bytes) / rate), bytes, total, null, null);
+                }
+            });
+        } catch (Exception unavailable) {
+            if (!activeProcessIds.containsKey(id)) throw new YoutubeDL.CanceledException();
+            return null;
+        } finally {
+            transfers.remove(id);
+        }
     }
 
     private void runDownload(
@@ -435,21 +620,69 @@ public class MomoEnginePlugin extends Plugin {
             };
 
             try {
-                activeProcessIds.put(id, pid1);
-                YoutubeDLRequest req = buildDownloadRequest(
-                        url, workDir, kind, formatId, container, fragments,
-                        embedMetadata, embedSubtitles, subtitleLang, false
-                );
-                YoutubeDL.getInstance().execute(req, pid1, callback);
+                if (!activeProcessIds.containsKey(id)) throw new YoutubeDL.CanceledException();
+                File info = preparedInfo(url);
+                try {
+                    File direct = info != null && "video".equals(kind) && "mp4".equals(container) && !embedSubtitles
+                        ? tryDirect(id, url, formatId, workDir) : null;
+                    if (!activeProcessIds.containsKey(id)) throw new YoutubeDL.CanceledException();
+                    if (direct == null) {
+                        YoutubeDLRequest req = buildDownloadRequest(
+                                url, workDir, kind, formatId, container, fragments,
+                                embedMetadata, embedSubtitles, subtitleLang, false, info
+                        );
+                        warm.execute(getContext(), req, pid1, callback);
+                    } else if (embedMetadata && ffmpegReady) {
+                        emitProgress(id, "merging", 100f, null, null, direct.length(), direct.length(), null, null);
+                        // Only tag the completed file. Never fetch another copy for metadata.
+                        YoutubeDLRequest tag = new YoutubeDLRequest(java.util.Collections.emptyList());
+                        tag.addOption("--load-info-json", info.getAbsolutePath());
+                        tag.addOption("--no-overwrites");
+                        tag.addOption("--no-playlist");
+                        tag.addOption("--no-warnings");
+                        tag.addOption("--embed-metadata");
+                        tag.addOption("-f", buildVideoSelector(formatId, container));
+                        tag.addOption("-o", direct.getAbsolutePath().replace("%", "%%"));
+                        try {
+                            warm.execute(getContext(), tag, pid1, callback);
+                        } catch (YoutubeDL.CanceledException e) {
+                            throw e;
+                        } catch (Exception e) {
+                            if (!direct.isFile() || direct.length() == 0) throw e;
+                        }
+                    }
+                } catch (YoutubeDL.CanceledException cancelled) {
+                    throw cancelled;
+                } catch (Exception error) {
+                    if (info == null || !activeProcessIds.containsKey(id)) throw error;
+                    // Expired CDN URL. Re-inspect once, retaining the chosen quality.
+                    inspections.remove(url);
+                    File refreshed = null;
+                    if (PlayerSources.supports(url)) {
+                        remember(url, inspectMedia(url, false));
+                        refreshed = preparedInfo(url);
+                    }
+                    try {
+                        if (!activeProcessIds.containsKey(id)) return;
+                        YoutubeDLRequest fresh = buildDownloadRequest(url, workDir, kind, formatId,
+                                container, fragments, embedMetadata, embedSubtitles, subtitleLang, false, refreshed);
+                        YoutubeDL.getInstance().execute(fresh, pid1, callback);
+                    } finally {
+                        if (refreshed != null) refreshed.delete();
+                    }
+                } finally {
+                    if (info != null) info.delete();
+                }
             } catch (YoutubeDL.CanceledException e) {
                 throw e;
             } catch (Exception firstErr) {
+                if (!activeProcessIds.containsKey(id)) return;
                 File producedAlready = findLargestMediaFile(workDir);
                 if (producedAlready == null) {
                     activeProcessIds.put(id, pid2);
                     YoutubeDLRequest fallback = buildDownloadRequest(
                             url, workDir, kind, "best", container, Math.min(8, fragments),
-                            false, false, subtitleLang, true
+                            false, false, subtitleLang, true, null
                     );
                     try {
                         YoutubeDL.getInstance().execute(fallback, pid2, callback);
@@ -461,6 +694,7 @@ public class MomoEnginePlugin extends Plugin {
                 }
             }
 
+            if (!activeProcessIds.containsKey(id)) throw new YoutubeDL.CanceledException();
             File produced = findLargestMediaFile(workDir);
             if (produced == null) {
                 emitProgress(id, "failed", 0, null, null, null, null, null, "Download finished but output file was not found.");
@@ -490,9 +724,12 @@ public class MomoEnginePlugin extends Plugin {
             boolean embedMetadata,
             boolean embedSubtitles,
             String subtitleLang,
-            boolean relaxedFallback
+            boolean relaxedFallback,
+            File info
     ) {
-        YoutubeDLRequest req = new YoutubeDLRequest(url);
+        YoutubeDLRequest req = info == null ? new YoutubeDLRequest(url)
+                : new YoutubeDLRequest(java.util.Collections.emptyList());
+        if (info != null) req.addOption("--load-info-json", info.getAbsolutePath());
         req.addOption("--newline");
         req.addOption("--progress");
         req.addOption("--no-warnings");
@@ -548,7 +785,7 @@ public class MomoEnginePlugin extends Plugin {
         File best = null;
         for (File f : files) {
             String n = f.getName().toLowerCase(Locale.ROOT);
-            if (f.isFile() && f.length() > 0 && !n.endsWith(".part") && !n.endsWith(".ytdl") && !n.endsWith(".temp")) {
+            if (f.isFile() && !n.matches(".*\\.temp\\.(mp4|mkv|webm|mov|flv|ts|mp3|m4a|flac|opus|wav)$") && f.length() > 0 && !n.endsWith(".part") && !n.endsWith(".ytdl") && !n.endsWith(".temp")) {
                 if (best == null || f.length() > best.length()) {
                     best = f;
                 }
@@ -733,8 +970,11 @@ public class MomoEnginePlugin extends Plugin {
         String id = call.getString("id", "");
         if (id != null && !id.isEmpty()) {
             String activePid = activeProcessIds.remove(id);
+            DirectMp4 transfer = transfers.get(id);
+            if (transfer != null) executor.execute(transfer::cancel);
             for (String pid : new String[]{activePid, sanitizeId(id), sanitizeId(id) + "_fb"}) {
                 if (pid == null) continue;
+                warm.cancel(pid);
                 try {
                     YoutubeDL.getInstance().destroyProcessById(pid);
                 } catch (Exception ignored) {

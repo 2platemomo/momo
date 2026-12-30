@@ -41,7 +41,7 @@ JOB_ID_RE = re.compile(r"^[a-f0-9-]{36}$")
 
 WORK_ROOT = Path(os.environ.get("MOMO_WORK_DIR", "/tmp/momo-jobs")).resolve()
 API_KEY = os.environ.get("MOMO_API_KEY", "").strip()
-TOKEN_SECRET = hashlib.sha256((API_KEY or uuid.uuid4().hex).encode("utf-8")).digest()
+TOKEN_SECRET = hashlib.sha256(b"momo-file-token:" + (API_KEY or uuid.uuid4().hex).encode("utf-8")).digest()
 FILE_TOKEN_TTL_SECONDS = 900
 JOB_TTL_SECONDS = max(60, int(os.environ.get("MOMO_JOB_TTL_SECONDS", "1800")))
 MAX_CONCURRENT_JOBS = max(1, min(6, int(os.environ.get("MOMO_MAX_JOBS", "2"))))
@@ -143,6 +143,49 @@ def build_video_selector(format_id: str) -> str:
 def _is_likely_playlist(url: str) -> bool:
     lower = url.lower()
     return "list=" in lower or "/playlist" in lower or "/channel/" in lower or "/@" in lower
+
+
+def _is_youtube_host(url: str) -> bool:
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com")
+
+
+def _youtube_fast_usable(data: dict[str, object]) -> bool:
+    if data.get("is_live"):
+        return False
+    formats = data.get("formats")
+    if not isinstance(formats, list):
+        return False
+    has_hd_video = False
+    has_audio = False
+    for fmt in formats:
+        if not isinstance(fmt, dict) or fmt.get("has_drm"):
+            continue
+        url = fmt.get("url")
+        if not isinstance(url, str) or not url.startswith("https://"):
+            continue
+        vcodec = fmt.get("vcodec") or "none"
+        acodec = fmt.get("acodec") or "none"
+        height = fmt.get("height") or 0
+        if vcodec != "none" and isinstance(height, (int, float)) and height >= 720:
+            has_hd_video = True
+        if acodec != "none":
+            has_audio = True
+    return has_hd_video and has_audio
+
+
+def _friendly_inspect_error(stderr: str) -> str:
+    text = (stderr or "").strip()
+    if not text:
+        return "Could not inspect URL."
+    if "403 Forbidden" in text or "HTTP Error 403" in text:
+        return "The site denied access (403). Check whether the link opens in your browser."
+    lower = text.lower()
+    if "logged-in" in lower or "login required" in lower or "--cookies-from-browser" in lower:
+        return "The site requires access or login. Only public videos can be inspected."
+    if "Failed to parse JSON" in text and "<" in text:
+        return "The site returned a web page instead of video details. Check the link or try again later."
+    return text.splitlines()[-1][:240]
 
 
 def safe_job_dir(job_id: str) -> Path:
@@ -311,7 +354,8 @@ async def inspect_media(body: InspectRequest, _: None = Depends(verify_auth)) ->
     if not yt_dlp:
         raise HTTPException(status_code=503, detail="yt-dlp is not installed on this server.")
 
-    playlist_flag = "--flat-playlist" if _is_likely_playlist(safe_url) else "--no-playlist"
+    is_playlist = _is_likely_playlist(safe_url)
+    playlist_flag = "--flat-playlist" if is_playlist else "--no-playlist"
     base_cmd = [
         yt_dlp,
         "--dump-single-json",
@@ -319,12 +363,31 @@ async def inspect_media(body: InspectRequest, _: None = Depends(verify_auth)) ->
         "--no-check-formats",
         "--geo-bypass",
         "--socket-timeout",
-        "15",
+        "12",
         "--extractor-retries",
         "2",
         "--skip-download",
         playlist_flag,
     ]
+    import json
+
+    # Fast YouTube single-video path matching Android Test 2 (falls back when HD+audio missing).
+    if not is_playlist and _is_youtube_host(safe_url):
+        fast_proc = await asyncio.create_subprocess_exec(
+            *base_cmd, "--extractor-args", "youtube:player_skip=initial_data,js", "--", safe_url,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            f_out, _ = await asyncio.wait_for(fast_proc.communicate(), timeout=20)
+            if fast_proc.returncode == 0:
+                candidate = json.loads(f_out.decode("utf-8"))
+                if _youtube_fast_usable(candidate):
+                    return {"json": candidate}
+        except (asyncio.TimeoutError, ValueError, UnicodeDecodeError):
+            if fast_proc.returncode is None:
+                fast_proc.kill()
+
     proc = await asyncio.create_subprocess_exec(
         *base_cmd, "--", safe_url,
         stdout=asyncio.subprocess.PIPE,
@@ -352,10 +415,8 @@ async def inspect_media(body: InspectRequest, _: None = Depends(verify_auth)) ->
             retry.kill()
 
     if proc.returncode != 0:
-        msg = (stderr.decode("utf-8", errors="ignore").strip().splitlines() or ["Could not inspect URL."])[-1]
-        raise HTTPException(status_code=400, detail=msg[:240])
-
-    import json
+        msg = _friendly_inspect_error(stderr.decode("utf-8", errors="ignore"))
+        raise HTTPException(status_code=400, detail=msg)
 
     return {"json": json.loads(stdout.decode("utf-8"))}
 
@@ -564,6 +625,13 @@ def cancel_download(job_id: str, _: None = Depends(verify_auth)) -> dict[str, bo
     return {"cancelled": True}
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        validate_safe_url(resolved)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
 @app.get("/api/feed")
 def fetch_feed(url: str = Query(..., min_length=1, max_length=2048), _: None = Depends(verify_auth)) -> dict[str, str]:
     try:
@@ -571,10 +639,10 @@ def fetch_feed(url: str = Query(..., min_length=1, max_length=2048), _: None = D
     except ValueError as err:
         raise HTTPException(status_code=400, detail=str(err)) from None
 
-    req = urllib.request.Request(safe_url, headers={"User-Agent": "MOMO/1.1 (+https://github.com/2platemomo/momo)"})
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    req = urllib.request.Request(safe_url, headers={"User-Agent": "MOMO/1.3.1 (+https://github.com/2platemomo/momo)"})
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            validate_safe_url(resp.geturl())
+        with opener.open(req, timeout=15) as resp:
             data = resp.read(MAX_FEED_BYTES + 1)
             if len(data) > MAX_FEED_BYTES:
                 raise HTTPException(status_code=413, detail="Feed exceeded 2 MB limit.")

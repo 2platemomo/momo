@@ -7,16 +7,32 @@ use tokio::process::Command;
 use url::Url;
 use uuid::Uuid;
 
+const MAX_URL_LEN: usize = 2048;
+const MAX_FEED_BYTES: usize = 2 * 1024 * 1024;
+
 pub fn validate_http_url(raw: &str) -> Result<Url, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("Enter a video, audio, or feed URL.".to_string());
     }
+    if trimmed.len() > MAX_URL_LEN {
+        return Err("URL is too long.".to_string());
+    }
+    if trimmed.starts_with('-') || trimmed.chars().any(|c| (c as u32) < 0x20 || c as u32 == 0x7F) {
+        return Err("URL contains invalid characters.".to_string());
+    }
     let parsed = Url::parse(trimmed).map_err(|_| "Enter a valid URL starting with https:// or http://.".to_string())?;
     match parsed.scheme() {
-        "http" | "https" => Ok(parsed),
-        _ => Err("Only http:// and https:// URLs are supported.".to_string()),
+        "http" | "https" => {}
+        _ => return Err("Only http:// and https:// URLs are supported.".to_string()),
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("URLs with embedded credentials are not allowed.".to_string());
+    }
+    if parsed.host_str().is_none() {
+        return Err("URL must include a valid hostname.".to_string());
+    }
+    Ok(parsed)
 }
 
 pub fn find_binary(name: &str) -> Option<PathBuf> {
@@ -178,21 +194,32 @@ pub async fn update_yt_dlp() -> Result<String, String> {
 pub async fn fetch_subscription(feed_url: &str, existing_id: Option<String>) -> Result<Subscription, String> {
     let parsed = validate_http_url(feed_url)?;
     let client = reqwest::Client::builder()
-        .user_agent("MOMO/1.0 (+https://github.com/2platemomo/momo)")
+        .user_agent("MOMO/1.3.1 (+https://github.com/2platemomo/momo)")
         .timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::limited(4))
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
 
-    let xml = client
+    let resp = client
         .get(parsed.clone())
         .send()
         .await
         .map_err(|e| format!("Could not fetch feed: {e}"))?
         .error_for_status()
-        .map_err(|e| format!("Feed returned an error: {e}"))?
-        .text()
+        .map_err(|e| format!("Feed returned an error: {e}"))?;
+
+    validate_http_url(resp.url().as_str())?;
+    if resp.content_length().map(|len| len as usize > MAX_FEED_BYTES).unwrap_or(false) {
+        return Err("Feed exceeded 2 MB limit.".to_string());
+    }
+    let bytes = resp
+        .bytes()
         .await
         .map_err(|e| format!("Could not read feed body: {e}"))?;
+    if bytes.len() > MAX_FEED_BYTES {
+        return Err("Feed exceeded 2 MB limit.".to_string());
+    }
+    let xml = String::from_utf8_lossy(&bytes);
 
     parse_feed_xml(&xml, parsed.as_str(), existing_id)
 }
@@ -348,6 +375,10 @@ mod tests {
         assert!(validate_http_url("http://example.com/video").is_ok());
         assert!(validate_http_url("").is_err());
         assert!(validate_http_url("file:///etc/passwd").is_err());
+        assert!(validate_http_url("https://user:pass@example.com/video").is_err());
+        assert!(validate_http_url("--exec=whoami").is_err());
+        assert!(validate_http_url("https://example.com/\nline").is_err());
+        assert!(validate_http_url(&format!("https://example.com/{}", "a".repeat(2100))).is_err());
         assert!(validate_http_url("not-a-url").is_err());
     }
 

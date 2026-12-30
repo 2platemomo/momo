@@ -26,6 +26,7 @@ import {
   isValidHttpUrl,
   statusLabel,
 } from '../lib/format';
+import { isAndroidNative } from '../lib/mobile';
 import type {
   AppSettings,
   DownloadRequest,
@@ -40,7 +41,7 @@ interface DownloadViewProps {
   engine: EngineStatus | null;
   queue: DownloadTask[];
   urlInputRef: React.RefObject<HTMLInputElement | null>;
-  onInspect: (url: string) => Promise<MediaInfo>;
+  onInspect: (url: string, browser?: boolean) => Promise<MediaInfo>;
   onStartDownload: (request: DownloadRequest) => Promise<void>;
   onCancel: (id: string) => Promise<void>;
   onRetry: (id: string) => Promise<void>;
@@ -97,7 +98,29 @@ export function DownloadView({
   const canOpenLocal = canOpenFiles();
   const hasFinished = queue.some((t) => !isActiveStatus(t.status));
 
-  async function handleInspect(e?: React.FormEvent, explicitUrl?: string) {
+  const revision = useRef(0);
+  const [slow, setSlow] = useState(false);
+  const [playerPending, setPlayerPending] = useState(false);
+  useEffect(() => {
+    setSlow(false);
+    if (!inspecting) return;
+    const timer = window.setTimeout(() => setSlow(true), 2200);
+    return () => window.clearTimeout(timer);
+  }, [inspecting, url]);
+  const canTryPlayer = isAndroidNative() && !settings.backendApiUrl?.trim() &&
+    /^https:\/\//i.test(url.trim()) && isValidHttpUrl(url) && !inspected && (urlError || slow);
+
+
+  function changeLink(value: string) {
+    revision.current++;
+    setUrl(value);
+    setUrlError(null);
+    setInspected(null);
+    setInspecting(false);
+    setPlayerPending(false);
+  }
+
+  async function handleInspect(e?: React.FormEvent, explicitUrl?: string, browser = false) {
     e?.preventDefault();
     const target = (explicitUrl ?? url).trim();
     if (!isValidHttpUrl(target)) {
@@ -106,9 +129,13 @@ export function DownloadView({
       return;
     }
     setUrlError(null);
+    const current = ++revision.current;
+    setInspected(null);
     setInspecting(true);
+    setPlayerPending(browser);
     try {
-      const info = await onInspect(target);
+      const info = await onInspect(target, browser);
+      if (current !== revision.current) return;
       setInspected(info);
       // Always default to highest possible quality available ('best') first.
       const preferred =
@@ -120,34 +147,40 @@ export function DownloadView({
           : info.audioFormats[0];
       setSelectedFormatId(preferred?.formatId ?? (kind === 'video' ? 'best' : 'bestaudio'));
     } catch (err) {
+      if (current !== revision.current) return;
       setUrlError(err instanceof Error ? err.message : 'Could not inspect this URL.');
     } finally {
-      setInspecting(false);
+      if (current === revision.current) {
+        setInspecting(false);
+        setPlayerPending(false);
+      }
     }
   }
 
   function handleInputPaste(e: React.ClipboardEvent<HTMLInputElement>) {
     const pasted = e.clipboardData?.getData('text')?.trim() ?? '';
     if (isValidHttpUrl(pasted)) {
-      window.setTimeout(() => {
-        void handleInspect(undefined, pasted);
-      }, 0);
+      e.preventDefault();
+      changeLink(pasted);
+      void handleInspect(undefined, pasted);
     }
   }
 
   async function handlePaste() {
+    const before = revision.current;
     try {
       const text = (await readClipboardText()).trim();
+      if (before !== revision.current) return;
       if (!text) {
         setUrlError('Clipboard is empty.');
         return;
       }
-      setUrl(text);
-      setUrlError(null);
+      changeLink(text);
       if (isValidHttpUrl(text)) {
         await handleInspect(undefined, text);
       }
     } catch {
+      if (before !== revision.current) return;
       setUrlError('Clipboard access was denied. Paste directly with Ctrl+V.');
     }
   }
@@ -276,10 +309,7 @@ export function DownloadView({
                 autoComplete="off"
                 spellCheck={false}
                 value={url}
-                onChange={(e) => {
-                  setUrl(e.target.value);
-                  if (urlError) setUrlError(null);
-                }}
+                onChange={(e) => changeLink(e.target.value)}
                 onPaste={handleInputPaste}
                 placeholder="Paste video link…"
                 aria-invalid={urlError ? 'true' : undefined}
@@ -305,6 +335,21 @@ export function DownloadView({
                 <ClipboardPaste size={15} aria-hidden="true" />
                 <span>Paste</span>
               </button>
+              {url.trim() && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  aria-label="Clear link"
+                  title="Clear link"
+                  style={{ paddingInline: 0, width: 38 }}
+                  onClick={() => {
+                    changeLink('');
+                    urlInputRef.current?.focus();
+                  }}
+                >
+                  <X size={17} aria-hidden="true" />
+                </button>
+              )}
               <button
                 type="submit"
                 className="btn-primary"
@@ -326,6 +371,13 @@ export function DownloadView({
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+            {canTryPlayer && (
+              <button type="button" className="btn-secondary"
+                disabled={playerPending}
+                onClick={() => void handleInspect(undefined, url, true)}>
+                <Film size={15} aria-hidden="true" /> Open player
+              </button>
+            )}
             {urlError ? (
               <p
                 id="momo-url-error"

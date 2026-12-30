@@ -10,11 +10,166 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{Mutex, Semaphore};
 use uuid::Uuid;
+
+const INFO_CACHE_TTL: Duration = Duration::from_secs(300);
+const INFO_CACHE_MAX: usize = 50;
+
+const ALLOWED_VIDEO_CONTAINERS: &[&str] = &["mp4", "mkv", "webm"];
+const ALLOWED_AUDIO_CONTAINERS: &[&str] = &["mp3", "m4a", "flac", "opus", "wav"];
+const ALLOWED_BROWSERS: &[&str] = &[
+    "chrome", "firefox", "edge", "brave", "safari", "chromium", "opera", "vivaldi",
+];
+
+struct TempInfoGuard(PathBuf);
+
+impl Drop for TempInfoGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+pub fn sanitize_container(kind: &MediaKind, raw: &str) -> String {
+    let normalized = raw.trim().to_ascii_lowercase();
+    match kind {
+        MediaKind::Audio => {
+            if ALLOWED_AUDIO_CONTAINERS.contains(&normalized.as_str()) {
+                normalized
+            } else {
+                "mp3".to_string()
+            }
+        }
+        MediaKind::Video => {
+            if ALLOWED_VIDEO_CONTAINERS.contains(&normalized.as_str()) {
+                normalized
+            } else {
+                "mp4".to_string()
+            }
+        }
+    }
+}
+
+pub fn sanitize_format_id(kind: &MediaKind, raw: &str) -> String {
+    let trimmed = raw.trim();
+    let valid = trimmed == "best"
+        || trimmed == "bestaudio"
+        || trimmed
+            .strip_prefix("height:")
+            .map(|h| (3..=4).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_digit()))
+            .unwrap_or(false)
+        || trimmed
+            .strip_prefix("id:")
+            .map(|id| {
+                !id.is_empty()
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            })
+            .unwrap_or(false);
+    if valid {
+        trimmed.to_string()
+    } else if *kind == MediaKind::Audio {
+        "bestaudio".to_string()
+    } else {
+        "best".to_string()
+    }
+}
+
+pub fn sanitize_subtitle_lang(raw: Option<&str>) -> String {
+    let trimmed = raw.unwrap_or("en").trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return "en".to_string();
+    }
+    let valid = trimmed.split(',').all(|part| {
+        let mut segs = part.splitn(2, '-');
+        let lang = segs.next().unwrap_or("");
+        let lang_ok = (2..=3).contains(&lang.len()) && lang.bytes().all(|b| b.is_ascii_alphabetic());
+        let region_ok = match segs.next() {
+            None => true,
+            Some(r) => (2..=8).contains(&r.len()) && r.bytes().all(|b| b.is_ascii_alphanumeric()),
+        };
+        lang_ok && region_ok
+    });
+    if valid {
+        trimmed.to_string()
+    } else {
+        "en".to_string()
+    }
+}
+
+fn sanitize_browser_cookies(raw: &str) -> Option<&str> {
+    let lowered = raw.trim();
+    ALLOWED_BROWSERS
+        .iter()
+        .copied()
+        .find(|b| b.eq_ignore_ascii_case(lowered))
+}
+
+pub fn is_youtube_host(url: &url::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let h = host.to_ascii_lowercase();
+    h == "youtu.be" || h == "youtube.com" || h.ends_with(".youtube.com")
+}
+
+pub fn youtube_fast_usable(json: &Value) -> bool {
+    if json.get("is_live").and_then(Value::as_bool).unwrap_or(false) {
+        return false;
+    }
+    let Some(formats) = json.get("formats").and_then(Value::as_array) else {
+        return false;
+    };
+    let mut has_hd_video = false;
+    let mut has_audio = false;
+    for f in formats {
+        if f.get("has_drm").and_then(Value::as_bool).unwrap_or(false) {
+            continue;
+        }
+        let Some(url) = f.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        if !url.starts_with("https://") {
+            continue;
+        }
+        let vcodec = f.get("vcodec").and_then(Value::as_str).unwrap_or("none");
+        let acodec = f.get("acodec").and_then(Value::as_str).unwrap_or("none");
+        let height = f.get("height").and_then(Value::as_u64).unwrap_or(0);
+        if vcodec != "none" && height >= 720 {
+            has_hd_video = true;
+        }
+        if acodec != "none" {
+            has_audio = true;
+        }
+    }
+    has_hd_video && has_audio
+}
+
+pub fn friendly_inspect_error(stderr: &str) -> String {
+    let trimmed = stderr.trim();
+    if trimmed.is_empty() {
+        return "yt-dlp could not inspect this URL.".to_string();
+    }
+    if trimmed.contains("403 Forbidden") || trimmed.contains("HTTP Error 403") {
+        return "The site denied access (403). Check whether the link opens in your browser.".to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("logged-in")
+        || lower.contains("login required")
+        || lower.contains("--cookies-from-browser")
+    {
+        return "The site requires access or login. Only public videos can be inspected.".to_string();
+    }
+    if trimmed.contains("Failed to parse JSON") && trimmed.contains('<') {
+        return "The site returned a web page instead of video details. Check the link or try again later.".to_string();
+    }
+    trimmed.lines().last().unwrap_or(trimmed).chars().take(240).collect()
+}
 
 pub struct ProgressUpdate {
     pub progress: f64,
@@ -32,6 +187,7 @@ pub struct DownloadManager {
     pub active_pids: Arc<Mutex<HashMap<String, u32>>>,
     pub settings: Arc<Mutex<AppSettings>>,
     pub semaphore: Arc<Mutex<Arc<Semaphore>>>,
+    pub info_cache: Arc<Mutex<HashMap<String, (Instant, String)>>>,
 }
 
 impl DownloadManager {
@@ -46,6 +202,7 @@ impl DownloadManager {
             active_pids: Arc::new(Mutex::new(HashMap::new())),
             settings: Arc::new(Mutex::new(settings)),
             semaphore: Arc::new(Mutex::new(Arc::new(Semaphore::new(max_dl)))),
+            info_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -53,6 +210,7 @@ impl DownloadManager {
         let mut sanitized = next;
         sanitized.concurrent_fragments = sanitized.concurrent_fragments.clamp(1, 16);
         sanitized.max_concurrent_downloads = sanitized.max_concurrent_downloads.clamp(1, 6);
+        sanitized.subtitle_lang = sanitize_subtitle_lang(Some(&sanitized.subtitle_lang));
         self.storage
             .save_settings(&sanitized)
             .map_err(|e| format!("Failed to save settings: {e}"))?;
@@ -60,11 +218,125 @@ impl DownloadManager {
         let old_max = cur.max_concurrent_downloads;
         *cur = sanitized.clone();
         drop(cur);
+        self.info_cache.lock().await.clear();
         if old_max != sanitized.max_concurrent_downloads {
             let mut sem = self.semaphore.lock().await;
             *sem = Arc::new(Semaphore::new(sanitized.max_concurrent_downloads as usize));
         }
         Ok(sanitized)
+    }
+
+    async fn remember_info(&self, url: &str, raw_json: &str, parsed: &Value) {
+        let has_formats = parsed
+            .get("formats")
+            .and_then(Value::as_array)
+            .map(|f| !f.is_empty())
+            .unwrap_or(false);
+        let is_live = parsed.get("is_live").and_then(Value::as_bool).unwrap_or(false);
+        let is_video = parsed.get("_type").and_then(Value::as_str).unwrap_or("video") == "video";
+        if !has_formats || is_live || !is_video {
+            return;
+        }
+        let mut cache = self.info_cache.lock().await;
+        let now = Instant::now();
+        cache.retain(|_, (at, _)| now.duration_since(*at) <= INFO_CACHE_TTL);
+        while cache.len() >= INFO_CACHE_MAX {
+            if let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        cache.insert(url.to_string(), (now, raw_json.to_string()));
+        if let Some(canonical) = parsed.get("webpage_url").and_then(Value::as_str) {
+            if canonical != url && validate_http_url(canonical).is_ok() {
+                cache.insert(canonical.to_string(), (now, raw_json.to_string()));
+            }
+        }
+    }
+
+    async fn take_cached_info_file(&self, url: &str) -> Option<TempInfoGuard> {
+        let raw = {
+            let mut cache = self.info_cache.lock().await;
+            match cache.get(url) {
+                Some((at, _)) if at.elapsed() > INFO_CACHE_TTL => {
+                    cache.remove(url);
+                    return None;
+                }
+                Some((_, json)) => json.clone(),
+                None => return None,
+            }
+        };
+        let path = std::env::temp_dir().join(format!("momo-info-{}.info.json", Uuid::new_v4()));
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .ok()?;
+            if file.write_all(raw.as_bytes()).is_err() {
+                let _ = std::fs::remove_file(&path);
+                return None;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if std::fs::write(&path, raw.as_bytes()).is_err() {
+                return None;
+            }
+        }
+        Some(TempInfoGuard(path))
+    }
+
+    async fn run_inspect_cmd(
+        yt_dlp: &std::path::Path,
+        url: &str,
+        is_playlist_url: bool,
+        browser_cookies: Option<&str>,
+        extra_args: &[&str],
+        timeout_secs: u64,
+    ) -> Result<std::process::Output, String> {
+        let mut cmd = Command::new(yt_dlp);
+        cmd.arg("--dump-single-json")
+            .arg("--no-warnings")
+            .arg("--no-check-formats")
+            .arg("--geo-bypass")
+            .arg("--socket-timeout")
+            .arg("12")
+            .arg("--extractor-retries")
+            .arg("2")
+            .arg("--skip-download")
+            .arg(if is_playlist_url {
+                "--flat-playlist"
+            } else {
+                "--no-playlist"
+            });
+        for arg in extra_args {
+            cmd.arg(arg);
+        }
+        if let Some(browser) = browser_cookies {
+            cmd.arg("--cookies-from-browser").arg(browser);
+        }
+        cmd.arg("--")
+            .arg(url)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+
+        tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
+            .await
+            .map_err(|_| "Metadata inspection timed out.".to_string())?
+            .map_err(|e| format!("Failed to run yt-dlp: {e}"))
     }
 
     pub async fn inspect_url(&self, raw_url: &str) -> Result<MediaInfo, String> {
@@ -73,64 +345,53 @@ impl DownloadManager {
             return Err("yt-dlp is not installed yet. Install yt-dlp (or run winget install yt-dlp.yt-dlp) and try again.".to_string());
         };
         let settings = self.settings.lock().await.clone();
+        let browser_cookies = sanitize_browser_cookies(&settings.cookies_from_browser);
         let is_playlist_url = parsed.query_pairs().any(|(k, _)| k == "list")
             || parsed.path().contains("/playlist")
             || parsed.path().contains("/channel/")
             || parsed.path().contains("/@");
 
-        let mut cmd = Command::new(&yt_dlp);
-        cmd.arg("--dump-single-json")
-            .arg("--no-warnings")
-            .arg("--no-check-formats")
-            .arg("--geo-bypass")
-            .arg("--socket-timeout")
-            .arg("15")
-            .arg("--extractor-retries")
-            .arg("2")
-            .arg("--skip-download");
-
-        if is_playlist_url {
-            cmd.arg("--flat-playlist");
-        } else {
-            cmd.arg("--no-playlist");
-        }
-
-        if settings.cookies_from_browser != "none" && !settings.cookies_from_browser.is_empty() {
-            cmd.arg("--cookies-from-browser")
-                .arg(&settings.cookies_from_browser);
-        }
-        cmd.arg("--").arg(parsed.as_str());
-        #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000);
-
-        let mut out = cmd
-            .output()
+        // Fast YouTube single-video path matching Android Test 2 (falls back when HD+audio missing).
+        if !is_playlist_url && is_youtube_host(&parsed) {
+            if let Ok(fast_out) = Self::run_inspect_cmd(
+                &yt_dlp,
+                parsed.as_str(),
+                false,
+                browser_cookies,
+                &["--extractor-args", "youtube:player_skip=initial_data,js"],
+                20,
+            )
             .await
-            .map_err(|e| format!("Failed to run yt-dlp: {e}"))?;
+            {
+                if fast_out.status.success() {
+                    if let Ok(raw_str) = std::str::from_utf8(&fast_out.stdout) {
+                        if let Ok(json) = serde_json::from_str::<Value>(raw_str) {
+                            if youtube_fast_usable(&json) {
+                                self.remember_info(parsed.as_str(), raw_str, &json).await;
+                                return Ok(parse_media_info(parsed.as_str(), &json));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut out =
+            Self::run_inspect_cmd(&yt_dlp, parsed.as_str(), is_playlist_url, browser_cookies, &[], 30)
+                .await?;
 
         // Retry once with browser impersonation for Cloudflare/bot-gated sites.
         if !out.status.success() {
-            let mut retry = Command::new(&yt_dlp);
-            retry
-                .arg("--dump-single-json")
-                .arg("--no-warnings")
-                .arg("--no-check-formats")
-                .arg("--geo-bypass")
-                .arg("--impersonate")
-                .arg("chrome")
-                .arg("--socket-timeout")
-                .arg("15")
-                .arg("--skip-download")
-                .arg(if is_playlist_url { "--flat-playlist" } else { "--no-playlist" });
-            if settings.cookies_from_browser != "none" && !settings.cookies_from_browser.is_empty() {
-                retry
-                    .arg("--cookies-from-browser")
-                    .arg(&settings.cookies_from_browser);
-            }
-            retry.arg("--").arg(parsed.as_str());
-            #[cfg(windows)]
-            retry.creation_flags(0x0800_0000);
-            if let Ok(r_out) = retry.output().await {
+            if let Ok(r_out) = Self::run_inspect_cmd(
+                &yt_dlp,
+                parsed.as_str(),
+                is_playlist_url,
+                browser_cookies,
+                &["--impersonate", "chrome"],
+                35,
+            )
+            .await
+            {
                 if r_out.status.success() {
                     out = r_out;
                 }
@@ -138,21 +399,26 @@ impl DownloadManager {
         }
 
         if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(if err.is_empty() {
-                "yt-dlp could not inspect this URL.".to_string()
-            } else {
-                err.lines().last().unwrap_or(&err).to_string()
-            });
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(friendly_inspect_error(&err));
         }
 
-        let json: Value = serde_json::from_slice(&out.stdout)
+        let raw_str = String::from_utf8_lossy(&out.stdout);
+        let json: Value = serde_json::from_str(&raw_str)
             .map_err(|e| format!("Could not parse media metadata: {e}"))?;
+        if !is_playlist_url {
+            self.remember_info(parsed.as_str(), &raw_str, &json).await;
+        }
         Ok(parse_media_info(parsed.as_str(), &json))
     }
 
-    pub async fn enqueue(&self, app: AppHandle, req: DownloadRequest) -> Result<DownloadTask, String> {
-        validate_http_url(&req.url)?;
+    pub async fn enqueue(&self, app: AppHandle, mut req: DownloadRequest) -> Result<DownloadTask, String> {
+        let safe_url = validate_http_url(&req.url)?;
+        req.url = safe_url.as_str().to_string();
+        req.container = sanitize_container(&req.kind, &req.container);
+        req.format_id = sanitize_format_id(&req.kind, &req.format_id);
+        req.subtitle_lang = Some(sanitize_subtitle_lang(req.subtitle_lang.as_deref()));
+
         let settings = self.settings.lock().await.clone();
         let output_dir = req
             .output_dir
@@ -245,11 +511,136 @@ impl DownloadManager {
         let ffmpeg_path = find_binary("ffmpeg");
         let aria2c_path = find_binary("aria2c");
 
+        let info_guard = self.take_cached_info_file(&task.request.url).await;
+        let used_cache = info_guard.is_some();
+
+        let (mut ok, mut final_file, mut err_msg) = self
+            .exec_download_attempt(
+                &app,
+                &task_id,
+                &task,
+                &yt_dlp,
+                &settings,
+                ffmpeg_path.as_ref(),
+                aria2c_path.as_ref(),
+                info_guard.as_ref().map(|g| g.0.as_path()),
+            )
+            .await;
+        drop(info_guard);
+
+        let was_cancelled = {
+            let tasks = self.tasks.lock().await;
+            tasks
+                .get(&task_id)
+                .map(|t| t.status == DownloadStatus::Cancelled)
+                .unwrap_or(true)
+        };
+        if was_cancelled {
+            return;
+        }
+
+        // Expired CDN URL in cached metadata: clear entry and retry once directly.
+        if !ok && used_cache {
+            let can_retry = {
+                let mut tasks = self.tasks.lock().await;
+                if let Some(t) = tasks.get_mut(&task_id) {
+                    if t.status == DownloadStatus::Cancelled {
+                        false
+                    } else {
+                        t.status = DownloadStatus::Downloading;
+                        t.progress = 0.0;
+                        t.speed = None;
+                        t.eta = None;
+                        t.downloaded_bytes = None;
+                        t.total_bytes = None;
+                        t.error = None;
+                        let _ = app.emit("download-updated", t.clone());
+                        true
+                    }
+                } else {
+                    false
+                }
+            };
+            if !can_retry {
+                return;
+            }
+            self.info_cache.lock().await.remove(&task.request.url);
+            (ok, final_file, err_msg) = self
+                .exec_download_attempt(
+                    &app,
+                    &task_id,
+                    &task,
+                    &yt_dlp,
+                    &settings,
+                    ffmpeg_path.as_ref(),
+                    aria2c_path.as_ref(),
+                    None,
+                )
+                .await;
+        }
+
+        let was_cancelled = {
+            let tasks = self.tasks.lock().await;
+            tasks
+                .get(&task_id)
+                .map(|t| t.status == DownloadStatus::Cancelled)
+                .unwrap_or(true)
+        };
+        if was_cancelled {
+            return;
+        }
+
+        if ok {
+            let completed = {
+                let mut tasks = self.tasks.lock().await;
+                let Some(t) = tasks.get_mut(&task_id) else {
+                    return;
+                };
+                t.status = DownloadStatus::Completed;
+                t.progress = 100.0;
+                t.speed = None;
+                t.eta = None;
+                t.output_path = final_file;
+                t.completed_at = Some(Utc::now().to_rfc3339());
+                t.clone()
+            };
+            let _ = app.emit("download-updated", &completed);
+            self.push_history(completed).await;
+        } else {
+            self.fail_task(
+                &app,
+                &task_id,
+                if err_msg.is_empty() {
+                    "Download failed. Check the URL or try updating yt-dlp."
+                } else {
+                    &err_msg
+                },
+            )
+            .await;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn exec_download_attempt(
+        &self,
+        app: &AppHandle,
+        task_id: &str,
+        task: &DownloadTask,
+        yt_dlp: &std::path::Path,
+        settings: &AppSettings,
+        ffmpeg_path: Option<&PathBuf>,
+        aria2c_path: Option<&PathBuf>,
+        info_json_path: Option<&std::path::Path>,
+    ) -> (bool, Option<String>, String) {
         let mut cmd = Command::new(yt_dlp);
         let output_template = PathBuf::from(&task.output_dir)
             .join("%(title).140s [%(id)s].%(ext)s")
             .to_string_lossy()
             .to_string();
+
+        if let Some(info_path) = info_json_path {
+            cmd.arg("--load-info-json").arg(info_path);
+        }
 
         cmd.arg("--newline")
             .arg("--progress")
@@ -294,9 +685,8 @@ impl DownloadManager {
             }
         }
 
-        if settings.cookies_from_browser != "none" && !settings.cookies_from_browser.is_empty() {
-            cmd.arg("--cookies-from-browser")
-                .arg(&settings.cookies_from_browser);
+        if let Some(browser) = sanitize_browser_cookies(&settings.cookies_from_browser) {
+            cmd.arg("--cookies-from-browser").arg(browser);
         }
 
         match task.request.kind {
@@ -329,7 +719,7 @@ impl DownloadManager {
             cmd.arg("--embed-thumbnail");
         }
         if task.request.embed_subtitles && task.request.kind == MediaKind::Video {
-            let lang = task.request.subtitle_lang.as_deref().unwrap_or("en");
+            let lang = sanitize_subtitle_lang(task.request.subtitle_lang.as_deref());
             cmd.arg("--write-auto-subs")
                 .arg("--write-subs")
                 .arg("--sub-langs")
@@ -337,25 +727,45 @@ impl DownloadManager {
                 .arg("--embed-subs");
         }
 
-        cmd.arg("--")
-            .arg(&task.request.url)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        if info_json_path.is_none() {
+            cmd.arg("--").arg(&task.request.url);
+        }
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000);
 
+        {
+            let tasks = self.tasks.lock().await;
+            if tasks
+                .get(task_id)
+                .map(|t| t.status == DownloadStatus::Cancelled)
+                .unwrap_or(true)
+            {
+                return (false, None, String::new());
+            }
+        }
+
         let mut child = match cmd.spawn() {
             Ok(c) => c,
-            Err(e) => {
-                self.fail_task(&app, &task_id, &format!("Could not spawn yt-dlp: {e}"))
-                    .await;
-                return;
-            }
+            Err(e) => return (false, None, format!("Could not spawn yt-dlp: {e}")),
         };
 
         if let Some(pid) = child.id() {
-            self.active_pids.lock().await.insert(task_id.clone(), pid);
+            self.active_pids.lock().await.insert(task_id.to_string(), pid);
+            let cancelled_during_spawn = {
+                let tasks = self.tasks.lock().await;
+                tasks
+                    .get(task_id)
+                    .map(|t| t.status == DownloadStatus::Cancelled)
+                    .unwrap_or(true)
+            };
+            if cancelled_during_spawn {
+                self.active_pids.lock().await.remove(task_id);
+                kill_pid_tree(pid).await;
+                let _ = child.wait().await;
+                return (false, None, String::new());
+            }
         }
 
         let stdout = child.stdout.take();
@@ -385,7 +795,7 @@ impl DownloadManager {
                 }
                 if let Some(update) = parse_progress_line(&line) {
                     let mut tasks = self.tasks.lock().await;
-                    if let Some(t) = tasks.get_mut(&task_id) {
+                    if let Some(t) = tasks.get_mut(task_id) {
                         if t.status == DownloadStatus::Cancelled {
                             break;
                         }
@@ -401,7 +811,7 @@ impl DownloadManager {
                     }
                 } else if line.contains("[Merger]") || line.contains("[ExtractAudio]") || line.contains("[EmbedThumbnail]") {
                     let mut tasks = self.tasks.lock().await;
-                    if let Some(t) = tasks.get_mut(&task_id) {
+                    if let Some(t) = tasks.get_mut(task_id) {
                         if t.status != DownloadStatus::Cancelled {
                             t.status = DownloadStatus::Merging;
                             let _ = app.emit("download-updated", t.clone());
@@ -413,51 +823,10 @@ impl DownloadManager {
 
         let status = child.wait().await;
         let _ = stderr_handle.await;
-        self.active_pids.lock().await.remove(&task_id);
-
-        let was_cancelled = {
-            let tasks = self.tasks.lock().await;
-            tasks
-                .get(&task_id)
-                .map(|t| t.status == DownloadStatus::Cancelled)
-                .unwrap_or(true)
-        };
-        if was_cancelled {
-            return;
-        }
-
-        match status {
-            Ok(code) if code.success() => {
-                let completed = {
-                    let mut tasks = self.tasks.lock().await;
-                    let Some(t) = tasks.get_mut(&task_id) else {
-                        return;
-                    };
-                    t.status = DownloadStatus::Completed;
-                    t.progress = 100.0;
-                    t.speed = None;
-                    t.eta = None;
-                    t.output_path = final_file;
-                    t.completed_at = Some(Utc::now().to_rfc3339());
-                    t.clone()
-                };
-                let _ = app.emit("download-updated", &completed);
-                self.push_history(completed).await;
-            }
-            _ => {
-                let err = last_err.lock().await.clone();
-                self.fail_task(
-                    &app,
-                    &task_id,
-                    if err.is_empty() {
-                        "Download failed. Check the URL or try updating yt-dlp."
-                    } else {
-                        &err
-                    },
-                )
-                .await;
-            }
-        }
+        self.active_pids.lock().await.remove(task_id);
+        let ok = matches!(status, Ok(code) if code.success());
+        let err = last_err.lock().await.clone();
+        (ok, final_file, err)
     }
 
     async fn fail_task(&self, app: &AppHandle, task_id: &str, message: &str) {
@@ -510,9 +879,11 @@ impl DownloadManager {
                 .map(|t| t.request.clone())
                 .ok_or_else(|| "Task not found.".to_string())?
         };
+        // Keep original task intact if starting the replacement fails.
+        let started = self.enqueue(app.clone(), req).await?;
         self.tasks.lock().await.remove(task_id);
         let _ = app.emit("download-removed", task_id);
-        self.enqueue(app, req).await
+        Ok(started)
     }
 
     pub async fn list_queue(&self) -> Vec<DownloadTask> {
@@ -790,6 +1161,7 @@ pub fn parse_media_info(original_url: &str, json: &Value) -> MediaInfo {
         thumbnail: json
             .get("thumbnail")
             .and_then(Value::as_str)
+            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
             .map(str::to_string),
         view_count: json.get("view_count").and_then(Value::as_u64),
         is_playlist,
@@ -870,5 +1242,55 @@ mod tests {
         assert_eq!(info.video_formats[1].label, "2160p 4K");
         assert_eq!(info.video_formats[2].label, "1080p HD");
         assert_eq!(info.audio_formats[0].format_id, "id:251");
+    }
+
+    #[test]
+    fn sanitizes_ipc_inputs_and_filters_unsafe_thumbnails() {
+        assert_eq!(sanitize_container(&MediaKind::Video, "exe"), "mp4");
+        assert_eq!(sanitize_container(&MediaKind::Audio, "FLAC"), "flac");
+        assert_eq!(sanitize_format_id(&MediaKind::Video, "--exec id"), "best");
+        assert_eq!(sanitize_format_id(&MediaKind::Video, "height:1080"), "height:1080");
+        assert_eq!(sanitize_format_id(&MediaKind::Audio, "id:251"), "id:251");
+        assert_eq!(sanitize_subtitle_lang(Some("en,hi")), "en,hi");
+        assert_eq!(sanitize_subtitle_lang(Some(";rm -rf /")), "en");
+        assert_eq!(sanitize_browser_cookies("Chrome"), Some("chrome"));
+        assert_eq!(sanitize_browser_cookies("--exec"), None);
+
+        let info = parse_media_info(
+            "https://youtu.be/x",
+            &serde_json::json!({"id":"x","title":"T","thumbnail":"javascript:alert(1)","formats":[]}),
+        );
+        assert_eq!(info.thumbnail, None);
+    }
+
+    #[test]
+    fn youtube_fast_requires_hd_and_audio() {
+        assert!(is_youtube_host(&url::Url::parse("https://youtu.be/test").unwrap()));
+        assert!(!is_youtube_host(&url::Url::parse("https://youtube.com.example.org/test").unwrap()));
+        let good = serde_json::json!({
+            "formats": [
+                {"url":"https://example.org/v","height":1080,"vcodec":"avc1"},
+                {"url":"https://example.org/a","acodec":"aac"}
+            ]
+        });
+        assert!(youtube_fast_usable(&good));
+        let low_res = serde_json::json!({
+            "formats": [
+                {"url":"https://example.org/v","height":360,"vcodec":"avc1"},
+                {"url":"https://example.org/a","acodec":"aac"}
+            ]
+        });
+        assert!(!youtube_fast_usable(&low_res));
+        let no_audio = serde_json::json!({
+            "formats": [{"url":"https://example.org/v","height":1080,"vcodec":"avc1","acodec":"none"}]
+        });
+        assert!(!youtube_fast_usable(&no_audio));
+    }
+
+    #[test]
+    fn maps_friendly_inspect_errors() {
+        assert!(friendly_inspect_error("ERROR: HTTP Error 403: Forbidden").contains("403"));
+        assert!(friendly_inspect_error("ERROR: Sign in; login required").contains("login"));
+        assert!(friendly_inspect_error("ERROR: Failed to parse JSON <html>").contains("web page"));
     }
 }

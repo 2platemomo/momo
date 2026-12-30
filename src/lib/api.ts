@@ -69,6 +69,7 @@ export async function installAppUpdate(info: AppUpdateInfo): Promise<void> {
 
 const INSPECT_CACHE_TTL_MS = 5 * 60 * 1000;
 const INSPECT_CACHE_MAX = 50;
+const pendingInspections = new Map<string, Promise<MediaInfo>>();
 const inspectCache = new Map<string, { at: number; info: MediaInfo }>();
 
 function readInspectCache(url: string): MediaInfo | null {
@@ -328,40 +329,56 @@ export async function saveSettings(settings: AppSettings): Promise<AppSettings> 
     backendApiKey: (settings.backendApiKey ?? '').trim(),
   };
   writeLocal(STORAGE_KEYS.settings, normalized);
+  pendingInspections.clear();
   inspectCache.clear();
   return normalized;
 }
 
-export async function inspectUrl(rawUrl: string): Promise<MediaInfo> {
+export async function inspectUrl(rawUrl: string, browser = false): Promise<MediaInfo> {
   const checked = validateSafeMediaUrl(rawUrl);
   if (!checked.ok) {
     throw new Error(checked.error);
   }
-  const cached = readInspectCache(checked.url);
+  const url = checked.url;
+  const cached = browser ? null : readInspectCache(url);
   if (cached) {
     return cached;
   }
-  if (isTauriRuntime()) {
-    const info = await tauriInvoke<MediaInfo>('inspect_url', { url: checked.url });
-    writeInspectCache(checked.url, info);
-    return info;
-  }
 
   const settings = readCurrentSettingsSync();
+  const isNativeAndroid = isAndroidNative() && !hasConfiguredBackend(settings);
+  const runInspect = async (): Promise<MediaInfo> => {
+    if (isTauriRuntime()) {
+      return tauriInvoke<MediaInfo>('inspect_url', { url });
+    }
+    if (isNativeAndroid) {
+      const { json } = await MomoEngine.inspectUrl({ url, browser });
+      return parseYtDlpJsonToMediaInfo(url, json);
+    }
+    if (hasConfiguredBackend(settings)) {
+      return inspectViaBackend(url, settings);
+    }
+    return null as unknown as MediaInfo;
+  };
 
-  // Android native standalone engine (on-device yt-dlp + FFmpeg + aria2c).
-  if (isAndroidNative() && !hasConfiguredBackend(settings)) {
-    const { json } = await MomoEngine.inspectUrl({ url: checked.url });
-    const info = parseYtDlpJsonToMediaInfo(checked.url, json);
-    writeInspectCache(checked.url, info);
-    return info;
-  }
-
-  // Configured backend API (iOS, Web, or optional Android remote mode).
-  if (hasConfiguredBackend(settings)) {
-    const info = await inspectViaBackend(checked.url, settings);
-    writeInspectCache(checked.url, info);
-    return info;
+  if (isTauriRuntime() || isNativeAndroid || hasConfiguredBackend(settings)) {
+    // Only deduplicate standard inspections so user-opened player flows never mix with cached ones.
+    if (browser) {
+      const info = await runInspect();
+      writeInspectCache(url, info);
+      return info;
+    }
+    const pending = pendingInspections.get(url);
+    if (pending) return pending;
+    const request = runInspect();
+    pendingInspections.set(url, request);
+    try {
+      const info = await request;
+      if (pendingInspections.get(url) === request) writeInspectCache(url, info);
+      return info;
+    } finally {
+      if (pendingInspections.get(url) === request) pendingInspections.delete(url);
+    }
   }
 
   // iOS requires a backend API URL — never pretend to download locally on iOS.

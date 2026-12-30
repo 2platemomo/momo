@@ -157,7 +157,7 @@ impl Default for AppSettings {
 
         Self {
             download_dir: default_dir,
-            default_video_quality: "1080".to_string(),
+            default_video_quality: "best".to_string(),
             default_video_container: "mp4".to_string(),
             default_audio_format: "mp3".to_string(),
             concurrent_fragments: 8,

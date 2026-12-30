@@ -35,7 +35,7 @@ export interface MomoProgressEvent {
 export interface MomoEnginePlugin {
   engineStatus(): Promise<EngineStatus>;
   updateYtDlp(): Promise<{ message: string }>;
-  inspectUrl(options: { url: string }): Promise<{ json: string }>;
+  inspectUrl(options: { url: string; browser?: boolean }): Promise<{ json: string }>;
   startDownload(options: {
     id: string;
     url: string;
