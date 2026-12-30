@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+dist/
+dist-ssr/
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/
+
+# Secrets & signing material (never commit)
+.env
+.env.*
+*.key
+*.pem
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.secret*
+credentials.json
+
+# Logs & temp
+*.log
+*.local
+.DS_Store
+Thumbs.db
