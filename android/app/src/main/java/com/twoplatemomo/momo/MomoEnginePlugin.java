@@ -202,7 +202,7 @@ public class MomoEnginePlugin extends Plugin {
                 ensureInitialized();
                 YoutubeDL.UpdateStatus status = YoutubeDL.getInstance().updateYoutubeDL(
                         getContext().getApplicationContext(),
-                        YoutubeDL.UpdateChannel.STABLE
+                        YoutubeDL.UpdateChannel._STABLE
                 );
                 String msg = status == YoutubeDL.UpdateStatus.DONE
                         ? "yt-dlp updated to latest stable release."
