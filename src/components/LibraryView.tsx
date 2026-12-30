@@ -7,7 +7,7 @@ import {
   Search,
   Trash2,
 } from 'lucide-react';
-import { isTauriRuntime, openPath, revealInFolder } from '../lib/api';
+import { canOpenFiles, isTauriRuntime, openPath, revealInFolder } from '../lib/api';
 import { formatBytes, formatRelativeDate } from '../lib/format';
 import type { DownloadRequest, DownloadTask } from '../types';
 
@@ -29,6 +29,7 @@ export function LibraryView({
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<KindFilter>('all');
   const inDesktop = isTauriRuntime();
+  const canOpenLocal = canOpenFiles();
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -175,24 +176,26 @@ export function LibraryView({
               </div>
 
               <div className="flex items-center gap-1.5" style={{ flexShrink: 0 }}>
-                {inDesktop && item.outputPath && (
+                {(canOpenLocal || (item.outputPath && item.outputPath.startsWith('http'))) && item.outputPath && (
                   <>
                     <button
                       type="button"
                       className="btn-secondary"
                       onClick={() => void openPath(item.outputPath!)}
                     >
-                      Open
+                      {item.outputPath.startsWith('http') ? 'Save' : 'Open'}
                     </button>
-                    <button
-                      type="button"
-                      className="btn-icon"
-                      onClick={() => void revealInFolder(item.outputPath!)}
-                      aria-label={`Show ${item.title} in folder`}
-                      title="Show in folder"
-                    >
-                      <FolderOpen size={15} aria-hidden="true" />
-                    </button>
+                    {inDesktop && (
+                      <button
+                        type="button"
+                        className="btn-icon"
+                        onClick={() => void revealInFolder(item.outputPath!)}
+                        aria-label={`Show ${item.title} in folder`}
+                        title="Show in folder"
+                      >
+                        <FolderOpen size={15} aria-hidden="true" />
+                      </button>
+                    )}
                   </>
                 )}
                 <button

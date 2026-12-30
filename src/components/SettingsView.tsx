@@ -1,13 +1,18 @@
-import { useState } from 'react';
-import { FolderOpen, Github, RefreshCw } from 'lucide-react';
+import { useRef, useState } from 'react';
+import { FolderOpen, Github, RefreshCw, ShieldCheck } from 'lucide-react';
 import {
+  APP_VERSION,
   GITHUB_ORG_URL,
+  GITHUB_RELEASES_URL,
   GITHUB_REPO_URL,
+  getRuntimeLabel,
   isTauriRuntime,
   openExternalUrl,
   pickDirectory,
   upgradeYtDlp,
 } from '../lib/api';
+import { testBackendHealth } from '../lib/mobile';
+import { validateBackendApiUrl } from '../lib/security';
 import type { AppSettings, EngineStatus } from '../types';
 
 interface SettingsViewProps {
@@ -24,10 +29,19 @@ export function SettingsView({
   onRefreshEngine,
 }: SettingsViewProps) {
   const [upgrading, setUpgrading] = useState(false);
+  const [testingApi, setTestingApi] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [apiMessage, setApiMessage] = useState<string | null>(null);
+  const apiTestReqId = useRef(0);
   const inDesktop = isTauriRuntime();
+  const runtime = getRuntimeLabel();
 
   function update<K extends keyof AppSettings>(key: K, value: AppSettings[K]) {
+    if (key === 'backendApiUrl' || key === 'backendApiKey') {
+      apiTestReqId.current += 1;
+      setApiMessage(null);
+      setTestingApi(false);
+    }
     void onSave({ ...settings, [key]: value });
   }
 
@@ -51,6 +65,39 @@ export function SettingsView({
       setUpgrading(false);
     }
   }
+
+  async function handleTestBackend() {
+    const check = validateBackendApiUrl(settings.backendApiUrl ?? '');
+    if (!check.ok) {
+      setApiMessage(check.error);
+      return;
+    }
+    const reqId = (apiTestReqId.current += 1);
+    setTestingApi(true);
+    setApiMessage(null);
+    try {
+      const status = await testBackendHealth(settings);
+      if (apiTestReqId.current !== reqId) return;
+      setApiMessage(
+        status.ytDlp.available
+          ? `Connected securely${status.ytDlp.version ? ` · yt-dlp ${status.ytDlp.version}` : ''}.`
+          : 'Reached server, but downloader engine reported unavailable.'
+      );
+      await onRefreshEngine();
+    } catch (err) {
+      if (apiTestReqId.current !== reqId) return;
+      setApiMessage(err instanceof Error ? err.message : 'Could not reach backend API.');
+    } finally {
+      if (apiTestReqId.current === reqId) setTestingApi(false);
+    }
+  }
+
+  const componentLabels =
+    runtime === 'android'
+      ? ['Embedded yt-dlp', 'Embedded FFmpeg', 'Embedded aria2c']
+      : runtime === 'ios'
+      ? ['Backend yt-dlp API', 'Backend FFmpeg', 'Backend aria2c']
+      : ['Downloader Core', 'Media Processor', 'Speed Accelerator'];
 
   return (
     <section aria-labelledby="settings-heading" className="space-y-6 pt-2">
@@ -85,6 +132,7 @@ export function SettingsView({
                 className="field-input font-mono text-xs"
                 value={settings.downloadDir}
                 onChange={(e) => update('downloadDir', e.target.value)}
+                readOnly={runtime === 'android' || runtime === 'ios'}
               />
               {inDesktop && (
                 <button type="button" className="btn-secondary" onClick={() => void handleChooseDir()}>
@@ -93,6 +141,11 @@ export function SettingsView({
                 </button>
               )}
             </div>
+            {runtime === 'android' && (
+              <span className="block text-xs" style={{ color: 'var(--ink-muted)' }}>
+                Saved safely to your phone&apos;s public Downloads/MOMO folder via Android MediaStore.
+              </span>
+            )}
           </div>
 
           <div className="grid grid-cols-2 gap-3">
@@ -204,7 +257,7 @@ export function SettingsView({
           </label>
         </div>
 
-        {/* Auth, Appearance & Binary Status */}
+        {/* Auth, Mobile API, Appearance & Binary Status */}
         <div className="space-y-5">
           <div className="surface-panel p-5 space-y-4">
             <h2 className="mono-label" style={{ color: 'var(--ink-secondary)' }}>
@@ -230,24 +283,83 @@ export function SettingsView({
               </button>
             </div>
 
-            <label className="block space-y-1.5">
-              <span className="text-sm font-medium">Browser cookies</span>
-              <select
-                className="field-select"
-                value={settings.cookiesFromBrowser}
-                onChange={(e) => update('cookiesFromBrowser', e.target.value)}
-              >
-                <option value="none">None</option>
-                <option value="chrome">Chrome</option>
-                <option value="edge">Microsoft Edge</option>
-                <option value="firefox">Firefox</option>
-                <option value="brave">Brave</option>
-              </select>
-              <span className="block text-xs" style={{ color: 'var(--ink-muted)' }}>
-                Helps download age-gated or member videos you already have access to.
-              </span>
-            </label>
+            {inDesktop && (
+              <label className="block space-y-1.5">
+                <span className="text-sm font-medium">Browser cookies</span>
+                <select
+                  className="field-select"
+                  value={settings.cookiesFromBrowser}
+                  onChange={(e) => update('cookiesFromBrowser', e.target.value)}
+                >
+                  <option value="none">None</option>
+                  <option value="chrome">Chrome</option>
+                  <option value="edge">Microsoft Edge</option>
+                  <option value="firefox">Firefox</option>
+                  <option value="brave">Brave</option>
+                </select>
+                <span className="block text-xs" style={{ color: 'var(--ink-muted)' }}>
+                  Helps download age-gated or member videos you already have access to.
+                </span>
+              </label>
+            )}
           </div>
+
+          {!inDesktop && (
+            <div className="surface-panel p-5 space-y-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="mono-label" style={{ color: 'var(--ink-secondary)' }}>
+                  Mobile Backend API {runtime === 'ios' ? '(Required on iOS)' : '(Optional)'}
+                </h2>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => void handleTestBackend()}
+                  disabled={testingApi}
+                >
+                  <ShieldCheck size={14} aria-hidden="true" />
+                  <span>{testingApi ? 'Testing…' : 'Test API'}</span>
+                </button>
+              </div>
+
+              <label className="block space-y-1">
+                <span className="text-sm font-medium">HTTPS Server URL</span>
+                <input
+                  type="url"
+                  inputMode="url"
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="field-input font-mono text-xs"
+                  value={settings.backendApiUrl ?? ''}
+                  onChange={(e) => update('backendApiUrl', e.target.value)}
+                  placeholder="https://momo-api.yourdomain.com"
+                />
+              </label>
+
+              <label className="block space-y-1">
+                <span className="text-sm font-medium">API Bearer Key (optional)</span>
+                <input
+                  type="password"
+                  autoComplete="off"
+                  className="field-input font-mono text-xs"
+                  value={settings.backendApiKey ?? ''}
+                  onChange={(e) => update('backendApiKey', e.target.value)}
+                  placeholder="Matches MOMO_API_KEY on server"
+                />
+              </label>
+
+              <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>
+                {runtime === 'android'
+                  ? 'Leave empty to use Android on-device yt-dlp + FFmpeg directly.'
+                  : 'iOS blocks embedded yt-dlp binaries. Point to your self-hosted MOMO server (server/ folder in repo). HTTPS required for remote hosts.'}
+              </p>
+
+              {apiMessage && (
+                <p role="status" className="text-xs font-mono" style={{ color: 'var(--ink-secondary)' }}>
+                  {apiMessage}
+                </p>
+              )}
+            </div>
+          )}
 
           <div className="surface-panel p-5 space-y-4">
             <div className="flex items-center justify-between gap-2">
@@ -267,7 +379,7 @@ export function SettingsView({
 
             <div className="space-y-2 text-sm">
               {[engine?.ytDlp, engine?.ffmpeg, engine?.aria2c].map((bin, idx) => {
-                const label = ['Downloader Core', 'Media Processor', 'Speed Accelerator'][idx];
+                const label = componentLabels[idx];
                 const ok = Boolean(bin?.available);
                 return (
                   <div
@@ -282,8 +394,8 @@ export function SettingsView({
                           {bin.version}
                         </span>
                       )}
-                      <span className="status-chip" data-tone={ok ? 'ok' : 'neutral'}>
-                        {ok ? 'Ready' : inDesktop ? 'Missing' : 'App only'}
+                      <span className="status-chip" data-tone={ok ? 'ok' : runtime === 'ios' ? 'warn' : 'neutral'}>
+                        {ok ? 'Ready' : inDesktop || runtime === 'android' ? 'Missing' : runtime === 'ios' ? 'Set API' : 'App only'}
                       </span>
                     </div>
                   </div>
@@ -300,7 +412,7 @@ export function SettingsView({
         </div>
       </div>
 
-      {/* 2platemomo Attribution */}
+      {/* Pre-configured Repository & Attribution */}
       <div className="surface-panel p-5 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-3.5">
           <img
@@ -313,7 +425,7 @@ export function SettingsView({
           />
           <div>
             <p className="font-semibold text-sm">
-              MOMO v{engine?.appVersion ?? '1.0.0'} · Built by{' '}
+              MOMO v{engine?.appVersion ?? APP_VERSION} · Built by{' '}
               <button
                 type="button"
                 className="underline underline-offset-2"
@@ -323,19 +435,28 @@ export function SettingsView({
               </button>
             </p>
             <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>
-              Fast, free, open-source video and audio downloader. MIT License.
+              Repository pre-configured · Zero manual repo setup · MIT License.
             </p>
           </div>
         </div>
 
-        <button
-          type="button"
-          className="btn-secondary"
-          onClick={() => void openExternalUrl(GITHUB_REPO_URL)}
-        >
-          <Github size={15} aria-hidden="true" />
-          <span>github.com/2platemomo/momo</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => void openExternalUrl(GITHUB_RELEASES_URL)}
+          >
+            <span>Releases</span>
+          </button>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => void openExternalUrl(GITHUB_REPO_URL)}
+          >
+            <Github size={15} aria-hidden="true" />
+            <span>github.com/2platemomo/momo</span>
+          </button>
+        </div>
       </div>
     </section>
   );

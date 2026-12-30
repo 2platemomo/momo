@@ -51,6 +51,8 @@ const INITIAL_SETTINGS: AppSettings = {
   subtitleLang: 'en',
   cookiesFromBrowser: 'none',
   theme: 'paper',
+  backendApiUrl: '',
+  backendApiKey: '',
 };
 
 export function App() {

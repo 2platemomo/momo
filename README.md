@@ -5,7 +5,7 @@
 # MOMO
 
 **Free, superfast, open-source universal video & audio downloader.**  
-Powered by Rust, Tauri v2, `yt-dlp`, and `FFmpeg` — built by **[2platemomo](https://github.com/2platemomo)**.
+Powered by Rust, Tauri v2, Capacitor, `yt-dlp`, and `FFmpeg` — built by **[2platemomo](https://github.com/2platemomo)**.
 
 [![Live App](https://img.shields.io/badge/Web%20App-momo--video.pages.dev-C83226?style=for-the-badge)](https://momo-video.pages.dev)
 [![Releases](https://img.shields.io/badge/Releases-Download-111110?style=for-the-badge)](https://github.com/2platemomo/momo/releases)
@@ -16,34 +16,47 @@ Powered by Rust, Tauri v2, `yt-dlp`, and `FFmpeg` — built by **[2platemomo](ht
 
 ---
 
-## Why MOMO?
+## Downloads (Windows · Android · iOS · Web)
 
-Most video downloaders are bloated, slow, ad-ridden, or wrapped in heavy Electron runtimes.  
-**MOMO** strips away the noise — giving you a razor-sharp **Rust** async engine inside a calm, editorial interface with **zero ads, zero trackers, and zero subscriptions**.
+| Platform | File | Engine |
+| --- | --- | --- |
+| **Windows x64** | `.exe` / `.msi` / portable `.zip` ([Releases](https://github.com/2platemomo/momo/releases)) | Native Rust + Tauri v2 + `yt-dlp` + `FFmpeg` |
+| **Android** | `MOMO-v1.1.0-android-arm64.apk` / `universal.apk` ([Releases](https://github.com/2platemomo/momo/releases)) | Standalone on-device `yt-dlp` + `FFmpeg` + `aria2c` (`youtubedl-android`) |
+| **iOS** | `MOMO-v1.1.0-ios-unsigned.ipa` ([Releases](https://github.com/2platemomo/momo/releases)) | Unsigned `.ipa` for AltStore / Sideloadly / TrollStore + self-hosted HTTPS backend (`./server`) |
+| **Web** | [momo-video.pages.dev](https://momo-video.pages.dev) | Same UI (preview mode or connect your HTTPS `./server` backend) |
 
-| Feature | What you get |
-| --- | --- |
-| **1,000+ Sites** | YouTube, Instagram, TikTok, X (Twitter), Reddit, Vimeo, SoundCloud, Bilibili, Twitch, and more |
-| **Blazing Fast** | Multi-fragment parallel downloads (`1–16×`), 16 MB buffers, HTTP chunking, and automatic `aria2c` acceleration |
-| **Full Format Control** | Video (`MP4`, `MKV`, `WebM` up to **4K / 8K**) & Audio (`MP3`, `M4A`, `FLAC`, `OPUS`, `WAV`) |
-| **Smart Post-Processing** | Embedded cover art, metadata tags, subtitles, and playlist item queueing |
-| **Built-In Queue & Library** | Real-time speed, ETA, progress tracking, cancel/retry, and searchable local history |
-| **Channel Feeds (RSS)** | Follow YouTube Atom & podcast RSS feeds and queue new uploads in one click |
-| **Sumi-e Ink & Obsidian UI** | Rice Paper light & Obsidian dark themes crafted with `Instrument Serif`, `DM Sans`, and `JetBrains Mono` |
-| **Lightweight & Private** | Local-only storage, no cloud uploads, no accounts, no telemetry |
+Same Sumi-e Ink & Obsidian UI (`Instrument Serif`, `DM Sans`, `JetBrains Mono`) and identical features across every platform — repository URL (`https://github.com/2platemomo/momo`) is already built in with zero manual repo setup.
 
 ---
 
-## Links
+## Security Highlights
+
+- **Strict URL & flag-injection protection:** Only `http://` / `https://` URLs allowed; blocks embedded credentials, control characters, and leading `-` flags, and always passes `--` before target URLs.
+- **No cleartext public traffic:** Android `network_security_config.xml` and `usesCleartextTraffic="false"` plus iOS App Transport Security block insecure public HTTP; remote backend APIs require HTTPS.
+- **Locked WebView & backups off:** `android:allowBackup="false"`, `webContentsDebuggingEnabled: false`, strict CSP meta tag, and external links opened outside the WebView.
+- **Hardened backend (`./server`):** DNS SSRF blocking against private/loopback/metadata IPs, constant-time Bearer API key verification (`MOMO_API_KEY`), argument-array subprocess execution (never `shell=True`), allowlisted formats/containers, path-traversal guards, and automatic temp-file cleanup.
+
+---
+
+## Self-Hosted Backend API (for iOS)
+
+Apple prohibits embedding `yt-dlp`/Python binaries inside iOS apps. Run the included hardened FastAPI backend anywhere with HTTPS:
+
+```bash
+docker build -t momo-api ./server
+docker run -d --name momo-api -p 8080:8080 \
+  -e MOMO_API_KEY="replace-with-a-strong-random-secret" \
+  momo-api
+```
+
+Then paste your `https://...` URL into **MOMO → 04 Settings → Mobile Backend API** and tap **Test API**.
+
+---
+
+## Links & License
 
 - **Web App:** [https://momo-video.pages.dev](https://momo-video.pages.dev)
-- **Download App (`v1.0.0`):** [Latest Release](https://github.com/2platemomo/momo/releases/tag/v1.0.0)
+- **Releases (Windows, Android APK, iOS IPA):** [https://github.com/2platemomo/momo/releases](https://github.com/2platemomo/momo/releases)
 - **Source & Issues:** [https://github.com/2platemomo/momo](https://github.com/2platemomo/momo)
-
----
-
-## Contributing & License
-
-Pull requests and issues are welcome. If MOMO saves you time, consider giving it a **★ Star**!
 
 Released under the [MIT License](./LICENSE) © 2026 [2platemomo](https://github.com/2platemomo).

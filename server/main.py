@@ -1,0 +1,546 @@
+"""MOMO self-hosted backend API (powers iOS app & optional Web/Android remote mode).
+
+Security features:
+- Strict URL validation + DNS SSRF protection (blocks private/loopback/metadata IPs)
+- Constant-time optional Bearer API key auth (MOMO_API_KEY)
+- Subprocess argument arrays only (never shell=True) + `--` before target URL
+- Strict allowlists for container, formatId, and subtitleLang
+- Path-traversal guards and automatic job TTL cleanup
+- Response size caps on RSS feed proxy
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import ipaddress
+import os
+import re
+import shutil
+import socket
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+
+VIDEO_CONTAINERS = {"mp4", "mkv", "webm"}
+AUDIO_CONTAINERS = {"mp3", "m4a", "flac", "opus", "wav"}
+FORMAT_ID_RE = re.compile(r"^(?:best|bestaudio|height:\d{3,4}|id:[a-zA-Z0-9._-]+)$")
+SUBTITLE_LANG_RE = re.compile(r"^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})?(?:,[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})?)*$")
+JOB_ID_RE = re.compile(r"^[a-f0-9-]{36}$")
+
+WORK_ROOT = Path(os.environ.get("MOMO_WORK_DIR", "/tmp/momo-jobs")).resolve()
+API_KEY = os.environ.get("MOMO_API_KEY", "").strip()
+TOKEN_SECRET = hashlib.sha256((API_KEY or uuid.uuid4().hex).encode("utf-8")).digest()
+FILE_TOKEN_TTL_SECONDS = 900
+JOB_TTL_SECONDS = max(60, int(os.environ.get("MOMO_JOB_TTL_SECONDS", "1800")))
+MAX_CONCURRENT_JOBS = max(1, min(6, int(os.environ.get("MOMO_MAX_JOBS", "2"))))
+MAX_FEED_BYTES = 2 * 1024 * 1024
+ALLOW_PRIVATE_HOSTS = os.environ.get("MOMO_ALLOW_PRIVATE_HOSTS", "false").lower() == "true"
+
+WORK_ROOT.mkdir(parents=True, exist_ok=True)
+
+
+def _is_blocked_ip(ip_str: str) -> bool:
+    ip = ipaddress.ip_address(ip_str)
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def validate_safe_url(raw: str, *, check_dns: bool = True) -> str:
+    trimmed = (raw or "").strip()
+    if not trimmed:
+        raise ValueError("URL is required.")
+    if len(trimmed) > 2048:
+        raise ValueError("URL is too long.")
+    if trimmed.startswith("-") or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in trimmed):
+        raise ValueError("URL contains invalid characters.")
+
+    parsed = urllib.parse.urlparse(trimmed)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("Only http:// and https:// URLs are allowed.")
+    if parsed.username or parsed.password:
+        raise ValueError("URLs with embedded credentials are not allowed.")
+    host = parsed.hostname
+    if not host:
+        raise ValueError("URL must include a valid hostname.")
+
+    if not ALLOW_PRIVATE_HOSTS:
+        lowered = host.lower()
+        if lowered in ("localhost", "ip6-localhost"):
+            raise ValueError("Local or private network URLs are blocked.")
+        try:
+            if _is_blocked_ip(lowered):
+                raise ValueError("Private or reserved IP addresses are blocked.")
+        except ValueError as err:
+            if "blocked" in str(err):
+                raise
+            # Hostname is not a literal IP — resolve when requested.
+            if check_dns:
+                try:
+                    infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+                except socket.gaierror:
+                    raise ValueError("Could not resolve host.") from None
+                for info in infos:
+                    ip_addr = info[4][0]
+                    if _is_blocked_ip(ip_addr):
+                        raise ValueError("URL resolves to a blocked private network address.")
+
+    return urllib.parse.urlunparse(parsed)
+
+
+def sanitize_container(kind: str, raw: str) -> str:
+    value = (raw or "").strip().lower()
+    if kind == "audio":
+        if value not in AUDIO_CONTAINERS:
+            raise ValueError("Unsupported audio container.")
+        return value
+    if value not in VIDEO_CONTAINERS:
+        raise ValueError("Unsupported video container.")
+    return value
+
+
+def sanitize_format_id(kind: str, raw: str) -> str:
+    value = (raw or "").strip()
+    if not FORMAT_ID_RE.match(value):
+        return "bestaudio" if kind == "audio" else "best"
+    return value
+
+
+def sanitize_subtitle_lang(raw: str | None) -> str:
+    value = (raw or "en").strip()
+    return value if SUBTITLE_LANG_RE.match(value) else "en"
+
+
+def build_video_selector(format_id: str) -> str:
+    if format_id == "best":
+        return "bestvideo+bestaudio/best"
+    if format_id.startswith("height:"):
+        h = int(format_id.split(":", 1)[1])
+        return f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
+    if format_id.startswith("id:"):
+        fid = format_id.split(":", 1)[1]
+        return f"{fid}+bestaudio/best"
+    return "bestvideo+bestaudio/best"
+
+
+def safe_job_dir(job_id: str) -> Path:
+    if not JOB_ID_RE.match(job_id):
+        raise ValueError("Invalid job id.")
+    candidate = (WORK_ROOT / job_id).resolve()
+    if not candidate.is_relative_to(WORK_ROOT):
+        raise ValueError("Invalid job directory.")
+    return candidate
+
+
+def create_file_token(job_id: str, expires_at: int | None = None) -> str:
+    exp = int(expires_at if expires_at is not None else time.time() + FILE_TOKEN_TTL_SECONDS)
+    sig = hmac.new(TOKEN_SECRET, f"{job_id}:{exp}".encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{exp}.{sig}"
+
+
+def verify_file_token(job_id: str, token: str | None) -> bool:
+    if not token or "." not in token:
+        return False
+    exp_str, sig = token.split(".", 1)
+    if not exp_str.isdigit():
+        return False
+    exp = int(exp_str)
+    if exp < int(time.time()):
+        return False
+    expected = hmac.new(TOKEN_SECRET, f"{job_id}:{exp}".encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expected)
+
+
+def verify_auth(authorization: str | None = Header(default=None)) -> None:
+    if not API_KEY:
+        return
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing bearer token.")
+    token = authorization[7:].strip()
+    if not hmac.compare_digest(token, API_KEY):
+        raise HTTPException(status_code=401, detail="Invalid API key.")
+
+
+def parse_progress_line(line: str) -> dict[str, object] | None:
+    text = line.strip()
+    if not text.startswith("MOMO|"):
+        return None
+    parts = text[5:].split("|")
+    if len(parts) < 6:
+        return None
+    try:
+        pct = float(parts[0].strip().rstrip("%"))
+    except ValueError:
+        return None
+
+    def clean(val: str) -> str | None:
+        v = val.strip()
+        return None if not v or v in ("NA", "Unknown", "None") else v
+
+    def to_int(val: str) -> int | None:
+        try:
+            return int(val.strip())
+        except ValueError:
+            return None
+
+    dl = to_int(parts[3])
+    tot = to_int(parts[4]) or to_int(parts[5])
+    return {
+        "progress": max(0.0, min(100.0, pct)),
+        "speed": clean(parts[1]),
+        "eta": clean(parts[2]),
+        "downloadedBytes": dl,
+        "totalBytes": tot,
+    }
+
+
+@dataclass
+class Job:
+    id: str
+    url: str
+    status: str = "queued"
+    progress: float = 0.0
+    speed: str | None = None
+    eta: str | None = None
+    downloaded_bytes: int | None = None
+    total_bytes: int | None = None
+    error: str | None = None
+    file_path: Path | None = None
+    created_at: float = field(default_factory=time.time)
+    proc: asyncio.subprocess.Process | None = None
+
+
+class InspectRequest(BaseModel):
+    url: str = Field(min_length=1, max_length=2048)
+
+
+class DownloadRequestBody(BaseModel):
+    url: str = Field(min_length=1, max_length=2048)
+    title: str = Field(default="", max_length=300)
+    kind: Literal["video", "audio"] = "video"
+    formatId: str = Field(default="best", max_length=64)
+    container: str = Field(default="mp4", max_length=16)
+    embedThumbnail: bool = True
+    embedMetadata: bool = True
+    embedSubtitles: bool = False
+    subtitleLang: str = Field(default="en", max_length=32)
+
+
+app = FastAPI(title="MOMO Backend API", version="1.1.0")
+allowed_origins = [o.strip() for o in os.environ.get("MOMO_ALLOWED_ORIGINS", "*").split(",") if o.strip()]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=allowed_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["Authorization", "Content-Type"],
+)
+
+jobs: dict[str, Job] = {}
+semaphore = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
+
+
+def cleanup_expired_jobs() -> None:
+    now = time.time()
+    expired = [jid for jid, j in jobs.items() if j.status in ("completed", "failed", "cancelled") and now - j.created_at > JOB_TTL_SECONDS]
+    for jid in expired:
+        jobs.pop(jid, None)
+        try:
+            d = safe_job_dir(jid)
+            shutil.rmtree(d, ignore_errors=True)
+        except ValueError:
+            pass
+
+
+def _find_binary_version(binary: str, arg: str) -> str | None:
+    path = shutil.which(binary)
+    if not path:
+        return None
+    import subprocess
+
+    try:
+        out = subprocess.run([path, arg], capture_output=True, text=True, timeout=5, check=False)
+        text = (out.stdout or out.stderr or "").splitlines()
+        return text[0].strip()[:64] if text else None
+    except Exception:
+        return None
+
+
+@app.get("/health")
+def health(_: None = Depends(verify_auth)) -> dict[str, object]:
+    cleanup_expired_jobs()
+    yt_dlp = shutil.which("yt-dlp")
+    return {
+        "status": "ok" if yt_dlp else "missing_yt_dlp",
+        "ytDlpVersion": _find_binary_version("yt-dlp", "--version") if yt_dlp else None,
+        "ffmpegAvailable": bool(shutil.which("ffmpeg")),
+        "aria2cAvailable": bool(shutil.which("aria2c")),
+    }
+
+
+@app.post("/api/inspect")
+async def inspect_media(body: InspectRequest, _: None = Depends(verify_auth)) -> dict[str, object]:
+    try:
+        safe_url = validate_safe_url(body.url)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from None
+
+    yt_dlp = shutil.which("yt-dlp")
+    if not yt_dlp:
+        raise HTTPException(status_code=503, detail="yt-dlp is not installed on this server.")
+
+    proc = await asyncio.create_subprocess_exec(
+        yt_dlp,
+        "--dump-single-json",
+        "--no-warnings",
+        "--flat-playlist",
+        "--skip-download",
+        "--",
+        safe_url,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=45)
+    except asyncio.TimeoutError:
+        proc.kill()
+        raise HTTPException(status_code=504, detail="Metadata inspection timed out.") from None
+
+    if proc.returncode != 0:
+        msg = (stderr.decode("utf-8", errors="ignore").strip().splitlines() or ["Could not inspect URL."])[-1]
+        raise HTTPException(status_code=400, detail=msg[:240])
+
+    import json
+
+    return {"json": json.loads(stdout.decode("utf-8"))}
+
+
+async def _run_job(job: Job, req: DownloadRequestBody, container: str, format_id: str, subtitle_lang: str) -> None:
+    async with semaphore:
+        if job.status == "cancelled":
+            return
+        job.status = "downloading"
+        work_dir = safe_job_dir(job.id)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        yt_dlp = shutil.which("yt-dlp")
+        if not yt_dlp:
+            job.status = "failed"
+            job.error = "yt-dlp is not installed on this server."
+            return
+
+        args = [
+            yt_dlp,
+            "--newline",
+            "--progress",
+            "--no-warnings",
+            "--restrict-filenames",
+            "--concurrent-fragments",
+            "8",
+            "--retries",
+            "8",
+            "--progress-template",
+            "download:MOMO|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s",
+            "--print",
+            "after_move:MOMO_FILE|%(filepath)s",
+            "-o",
+            str(work_dir / "%(title).120s [%(id)s].%(ext)s"),
+        ]
+
+        if shutil.which("aria2c"):
+            args += ["--downloader", "aria2c", "--downloader-args", "aria2c:-x 8 -s 8 -k 1M"]
+
+        if req.kind == "audio":
+            fmt = format_id[3:] if format_id.startswith("id:") else "bestaudio/best"
+            args += ["-f", fmt, "-x", "--audio-format", container, "--audio-quality", "0"]
+        else:
+            args += ["-f", build_video_selector(format_id), "--merge-output-format", container]
+
+        if req.embedMetadata:
+            args.append("--embed-metadata")
+        if req.embedThumbnail and container in {"mp4", "mkv", "mp3", "m4a", "flac", "opus"}:
+            args.append("--embed-thumbnail")
+        if req.embedSubtitles and req.kind == "video":
+            args += ["--write-auto-subs", "--write-subs", "--sub-langs", subtitle_lang, "--embed-subs"]
+
+        args += ["--", job.url]
+
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        job.proc = proc
+        final_file: Path | None = None
+        last_err = ""
+
+        assert proc.stdout is not None and proc.stderr is not None
+
+        async def read_err() -> None:
+            nonlocal last_err
+            async for raw in proc.stderr:
+                line = raw.decode("utf-8", errors="ignore").strip()
+                if line:
+                    last_err = line
+
+        err_task = asyncio.create_task(read_err())
+        async for raw in proc.stdout:
+            line = raw.decode("utf-8", errors="ignore").strip()
+            if line.startswith("MOMO_FILE|"):
+                candidate = Path(line.split("|", 1)[1].strip()).resolve()
+                if candidate.is_relative_to(work_dir) and candidate.is_file():
+                    final_file = candidate
+                continue
+            parsed = parse_progress_line(line)
+            if parsed:
+                job.progress = float(parsed["progress"])
+                job.speed = parsed["speed"]  # type: ignore[assignment]
+                job.eta = parsed["eta"]  # type: ignore[assignment]
+                job.downloaded_bytes = parsed["downloadedBytes"]  # type: ignore[assignment]
+                job.total_bytes = parsed["totalBytes"]  # type: ignore[assignment]
+                if job.progress >= 99.5:
+                    job.status = "merging"
+            elif "[Merger]" in line or "[ExtractAudio]" in line or "[EmbedThumbnail]" in line:
+                job.status = "merging"
+
+        rc = await proc.wait()
+        await err_task
+        job.proc = None
+
+        if job.status == "cancelled":
+            shutil.rmtree(work_dir, ignore_errors=True)
+            return
+
+        if rc == 0:
+            if final_file is None:
+                files = [p for p in work_dir.iterdir() if p.is_file() and not p.name.endswith((".part", ".ytdl"))]
+                if files:
+                    final_file = max(files, key=lambda p: p.stat().st_size).resolve()
+            if final_file and final_file.is_relative_to(work_dir):
+                job.file_path = final_file
+                job.status = "completed"
+                job.progress = 100.0
+                job.speed = None
+                job.eta = None
+                return
+
+        job.status = "failed"
+        job.speed = None
+        job.eta = None
+        job.error = (last_err or "Download failed.")[:240]
+
+
+@app.post("/api/downloads")
+async def create_download(body: DownloadRequestBody, _: None = Depends(verify_auth)) -> dict[str, str]:
+    cleanup_expired_jobs()
+    try:
+        safe_url = validate_safe_url(body.url)
+        container = sanitize_container(body.kind, body.container)
+        format_id = sanitize_format_id(body.kind, body.formatId)
+        subtitle_lang = sanitize_subtitle_lang(body.subtitleLang)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from None
+
+    job_id = str(uuid.uuid4())
+    job = Job(id=job_id, url=safe_url)
+    jobs[job_id] = job
+    asyncio.create_task(_run_job(job, body, container, format_id, subtitle_lang))
+    return {"id": job_id}
+
+
+@app.get("/api/downloads/{job_id}")
+def get_download_status(job_id: str, _: None = Depends(verify_auth)) -> dict[str, object]:
+    if not JOB_ID_RE.match(job_id) or job_id not in jobs:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    job = jobs[job_id]
+    file_ready = bool(job.status == "completed" and job.file_path and job.file_path.is_file())
+    return {
+        "id": job.id,
+        "status": job.status,
+        "progress": round(job.progress, 1),
+        "speed": job.speed,
+        "eta": job.eta,
+        "downloadedBytes": job.downloaded_bytes,
+        "totalBytes": job.total_bytes,
+        "error": job.error,
+        "fileReady": file_ready,
+        "downloadToken": create_file_token(job.id) if (file_ready and API_KEY) else None,
+    }
+
+
+@app.get("/api/downloads/{job_id}/file")
+def download_job_file(
+    job_id: str,
+    token: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
+) -> FileResponse:
+    if API_KEY:
+        bearer_ok = bool(
+            authorization
+            and authorization.startswith("Bearer ")
+            and hmac.compare_digest(authorization[7:].strip(), API_KEY)
+        )
+        if not (bearer_ok or verify_file_token(job_id, token)):
+            raise HTTPException(status_code=401, detail="Invalid or expired download token.")
+    if not JOB_ID_RE.match(job_id) or job_id not in jobs:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    job = jobs[job_id]
+    if job.status != "completed" or not job.file_path or not job.file_path.is_file():
+        raise HTTPException(status_code=404, detail="File not ready.")
+    work_dir = safe_job_dir(job_id)
+    resolved = job.file_path.resolve()
+    if not resolved.is_relative_to(work_dir):
+        raise HTTPException(status_code=403, detail="Invalid file path.")
+    return FileResponse(path=resolved, filename=resolved.name, media_type="application/octet-stream")
+
+
+@app.delete("/api/downloads/{job_id}")
+def cancel_download(job_id: str, _: None = Depends(verify_auth)) -> dict[str, bool]:
+    if not JOB_ID_RE.match(job_id) or job_id not in jobs:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    job = jobs[job_id]
+    job.status = "cancelled"
+    if job.proc and job.proc.returncode is None:
+        job.proc.terminate()
+    try:
+        shutil.rmtree(safe_job_dir(job_id), ignore_errors=True)
+    except ValueError:
+        pass
+    return {"cancelled": True}
+
+
+@app.get("/api/feed")
+def fetch_feed(url: str = Query(..., min_length=1, max_length=2048), _: None = Depends(verify_auth)) -> dict[str, str]:
+    try:
+        safe_url = validate_safe_url(url)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from None
+
+    req = urllib.request.Request(safe_url, headers={"User-Agent": "MOMO/1.1 (+https://github.com/2platemomo/momo)"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            validate_safe_url(resp.geturl())
+            data = resp.read(MAX_FEED_BYTES + 1)
+            if len(data) > MAX_FEED_BYTES:
+                raise HTTPException(status_code=413, detail="Feed exceeded 2 MB limit.")
+            return {"xml": data.decode("utf-8", errors="replace")}
+    except HTTPException:
+        raise
+    except (urllib.error.URLError, ValueError):
+        raise HTTPException(status_code=502, detail="Could not fetch feed.") from None

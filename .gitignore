@@ -7,6 +7,23 @@ dist-ssr/
 src-tauri/target/
 src-tauri/gen/
 
+# Mobile build outputs (keep android/ and ios/ source checked in)
+android/.gradle/
+android/build/
+android/app/build/
+android/app/src/main/assets/public/
+android/local.properties
+ios/App/build/
+ios/App/Pods/
+ios/App/App/public/
+out-android/
+out-ios/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
 # Secrets & signing material (never commit)
 .env
 .env.*

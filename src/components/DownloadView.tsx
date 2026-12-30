@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  canOpenFiles,
   isTauriRuntime,
   openPath,
   readClipboardText,
@@ -93,6 +94,7 @@ export function DownloadView({
   }, [kind, inspected, settings.defaultVideoContainer, settings.defaultAudioFormat]);
 
   const inDesktop = isTauriRuntime();
+  const canOpenLocal = canOpenFiles();
   const hasFinished = queue.some((t) => !isActiveStatus(t.status));
 
   async function handleInspect(e?: React.FormEvent, explicitUrl?: string) {
@@ -202,9 +204,24 @@ export function DownloadView({
             className="flex flex-wrap items-center gap-2"
             aria-label="Download settings summary"
           >
-            {inDesktop && engine && (
-              <span className="status-chip" data-tone={engine.ytDlp.available && engine.ffmpeg.available ? 'ok' : 'warn'}>
-                {engine.ytDlp.available && engine.ffmpeg.available ? 'Ready' : 'Setup required'}
+            {engine && (
+              <span
+                className="status-chip"
+                data-tone={
+                  engine.ytDlp.available && (inDesktop || engine.platform === 'android' ? engine.ffmpeg.available : true)
+                    ? 'ok'
+                    : engine.platform === 'ios' || inDesktop
+                    ? 'warn'
+                    : 'neutral'
+                }
+              >
+                {engine.ytDlp.available && (inDesktop || engine.platform === 'android' ? engine.ffmpeg.available : true)
+                  ? 'Ready'
+                  : engine.platform === 'ios'
+                  ? 'API URL needed'
+                  : engine.platform === 'browser-preview'
+                  ? 'Web preview'
+                  : 'Setup required'}
               </span>
             )}
             <span className="status-chip" data-tone="neutral">
@@ -690,13 +707,13 @@ export function DownloadView({
                           <span>Folder</span>
                         </button>
                       )}
-                      {task.status === 'completed' && task.outputPath && inDesktop && (
+                      {task.status === 'completed' && task.outputPath && (canOpenLocal || task.outputPath.startsWith('https://') || task.outputPath.startsWith('http://')) && (
                         <button
                           type="button"
                           className="btn-secondary"
                           onClick={() => void openPath(task.outputPath!)}
                         >
-                          Open
+                          {task.outputPath.startsWith('http') ? 'Save' : 'Open'}
                         </button>
                       )}
                       <button

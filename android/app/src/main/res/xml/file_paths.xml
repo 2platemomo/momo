@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <external-path name="momo_downloads" path="Download/MOMO/" />
+    <external-files-path name="momo_app_downloads" path="Download/" />
+    <cache-path name="momo_cache" path="." />
+</paths>

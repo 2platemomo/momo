@@ -1,0 +1,138 @@
+name: Build MOMO Mobile (Android & iOS)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify-web-and-server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install frontend dependencies
+        run: npm ci
+      - name: Typecheck, test, and build frontend
+        run: npm run typecheck && npm test && npm run build
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run backend security unit tests
+        run: |
+          pip install -r server/requirements.txt
+          PYTHONPATH=server python -m unittest discover -s server -p "test_*.py" -v
+
+  build-android:
+    needs: verify-web-and-server
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Install frontend dependencies & build web bundle
+        run: |
+          npm ci
+          npm run build
+      - name: Sync Capacitor Android
+        run: npx cap sync android
+      - name: Build Android APKs (on-device yt-dlp + FFmpeg + aria2c)
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+      - name: Collect & rename Android APKs
+        run: |
+          mkdir -p out-android
+          VERSION=$(node -p "require('./package.json').version")
+          for f in android/app/build/outputs/apk/debug/*.apk; do
+            base=$(basename "$f")
+            case "$base" in
+              *arm64-v8a*) cp "$f" "out-android/MOMO-v${VERSION}-android-arm64.apk" ;;
+              *armeabi-v7a*) cp "$f" "out-android/MOMO-v${VERSION}-android-armv7.apk" ;;
+              *universal*) cp "$f" "out-android/MOMO-v${VERSION}-android-universal.apk" ;;
+              *) cp "$f" "out-android/MOMO-v${VERSION}-${base}" ;;
+            esac
+          done
+          ls -lh out-android
+      - name: Upload Android APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: momo-android-apk
+          path: out-android/*.apk
+          if-no-files-found: error
+
+  build-ios:
+    needs: verify-web-and-server
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install frontend dependencies & build web bundle
+        run: |
+          npm ci
+          npm run build
+      - name: Sync Capacitor iOS
+        run: npx cap sync ios
+      - name: Build unsigned iOS device app (.ipa)
+        working-directory: ios/App
+        run: |
+          xcodebuild \
+            -workspace App.xcworkspace \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ONLY_ACTIVE_ARCH=NO \
+            clean build
+          mkdir -p ../../out-ios/Payload
+          cp -R build/Build/Products/Release-iphoneos/App.app ../../out-ios/Payload/
+          cd ../../out-ios
+          VERSION=$(node -p "require('../package.json').version")
+          zip -qry "MOMO-v${VERSION}-ios-unsigned.ipa" Payload
+          rm -rf Payload
+          ls -lh
+      - name: Upload iOS IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: momo-ios-ipa
+          path: out-ios/*.ipa
+          if-no-files-found: error
+
+  publish-mobile-release:
+    needs: [build-android, build-ios]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Attach mobile builds to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "MOMO ${TAG} — Windows, Android & iOS" --notes "Universal video & audio downloader by 2platemomo. Android APK includes on-device yt-dlp + FFmpeg + aria2c. iOS IPA is unsigned for AltStore / Sideloadly / TrollStore (connect an HTTPS MOMO backend from server/)."
+          gh release upload "$TAG" artifacts/* --clobber

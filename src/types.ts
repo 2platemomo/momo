@@ -120,6 +120,8 @@ export interface AppSettings {
   subtitleLang: string;
   cookiesFromBrowser: string;
   theme: 'paper' | 'obsidian';
+  backendApiUrl?: string;
+  backendApiKey?: string;
 }
 
 export interface BinaryInfo {
