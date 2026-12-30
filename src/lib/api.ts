@@ -35,7 +35,7 @@ import {
 export const GITHUB_REPO_URL = 'https://github.com/2platemomo/momo';
 export const GITHUB_RELEASES_URL = 'https://github.com/2platemomo/momo/releases/latest';
 export const GITHUB_ORG_URL = 'https://github.com/2platemomo';
-export const APP_VERSION = '1.2.0';
+export const APP_VERSION = '1.2.1';
 
 const INSPECT_CACHE_TTL_MS = 5 * 60 * 1000;
 const INSPECT_CACHE_MAX = 50;

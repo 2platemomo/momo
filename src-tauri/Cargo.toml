@@ -1,6 +1,6 @@
 [package]
 name = "momo"
-version = "1.2.0"
+version = "1.2.1"
 description = "MOMO — Superfast open-source universal video & audio downloader by 2platemomo"
 authors = ["2platemomo <2platemomo@users.noreply.github.com>"]
 license = "MIT"

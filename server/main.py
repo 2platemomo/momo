@@ -248,7 +248,7 @@ class DownloadRequestBody(BaseModel):
     subtitleLang: str = Field(default="en", max_length=32)
 
 
-app = FastAPI(title="MOMO Backend API", version="1.2.0")
+app = FastAPI(title="MOMO Backend API", version="1.2.1")
 allowed_origins = [o.strip() for o in os.environ.get("MOMO_ALLOWED_ORIGINS", "*").split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
