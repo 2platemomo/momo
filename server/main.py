@@ -15,6 +15,7 @@ import asyncio
 import hashlib
 import hmac
 import ipaddress
+import json
 import os
 import re
 import shutil
@@ -24,11 +25,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -47,6 +49,11 @@ JOB_TTL_SECONDS = max(60, int(os.environ.get("MOMO_JOB_TTL_SECONDS", "1800")))
 MAX_CONCURRENT_JOBS = max(1, min(6, int(os.environ.get("MOMO_MAX_JOBS", "2"))))
 MAX_FEED_BYTES = 2 * 1024 * 1024
 ALLOW_PRIVATE_HOSTS = os.environ.get("MOMO_ALLOW_PRIVATE_HOSTS", "false").lower() == "true"
+INFO_CACHE_TTL_SECONDS = 300
+INFO_CACHE_MAX = 50
+RATE_LIMIT_PER_MIN = max(0, int(os.environ.get("MOMO_RATE_LIMIT_PER_MIN", "30")))
+RATE_MAX_CLIENTS = 1024
+TRUST_PROXY_HEADERS = os.environ.get("MOMO_TRUST_PROXY_HEADERS", "false").lower() == "true"
 
 WORK_ROOT.mkdir(parents=True, exist_ok=True)
 
@@ -303,6 +310,105 @@ app.add_middleware(
 
 jobs: dict[str, Job] = {}
 semaphore = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
+_inspect_cache: dict[str, tuple[float, str]] = {}
+_pending_inspections: dict[str, asyncio.Task[dict[str, object]]] = {}
+_rate_buckets: dict[str, deque[float]] = {}
+
+
+@app.middleware("http")
+async def _security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    if request.url.path == "/health" or (
+        request.url.path.startswith("/api/") and not request.url.path.endswith("/file")
+    ):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
+def _client_ip(request: Request) -> str:
+    if TRUST_PROXY_HEADERS:
+        fwd = request.headers.get("x-forwarded-for", "")
+        first = fwd.split(",", 1)[0].strip()
+        if first:
+            return first
+    return request.client.host if request.client else "unknown"
+
+
+def _check_rate_limit(client_key: str, *, now: float | None = None) -> bool:
+    if RATE_LIMIT_PER_MIN <= 0:
+        return True
+    ts = now if now is not None else time.monotonic()
+    window_start = ts - 60.0
+    if len(_rate_buckets) >= RATE_MAX_CLIENTS and client_key not in _rate_buckets:
+        stale = [k for k, q in _rate_buckets.items() if not q or q[-1] <= window_start]
+        for k in stale:
+            _rate_buckets.pop(k, None)
+        if len(_rate_buckets) >= RATE_MAX_CLIENTS:
+            oldest_key = next(iter(_rate_buckets), None)
+            if oldest_key is not None:
+                _rate_buckets.pop(oldest_key, None)
+    bucket = _rate_buckets.setdefault(client_key, deque())
+    while bucket and bucket[0] <= window_start:
+        bucket.popleft()
+    if len(bucket) >= RATE_LIMIT_PER_MIN:
+        return False
+    bucket.append(ts)
+    return True
+
+
+def _remember_inspect(url: str, data: dict[str, object], *, now: float | None = None) -> None:
+    formats = data.get("formats")
+    if (
+        not isinstance(formats, list)
+        or not formats
+        or data.get("is_live")
+        or data.get("_type", "video") != "video"
+    ):
+        return
+    ts = now if now is not None else time.monotonic()
+    expired = [k for k, (at, _) in _inspect_cache.items() if ts - at > INFO_CACHE_TTL_SECONDS]
+    for k in expired:
+        _inspect_cache.pop(k, None)
+    while len(_inspect_cache) >= INFO_CACHE_MAX:
+        oldest = min(_inspect_cache.items(), key=lambda item: item[1][0])[0]
+        _inspect_cache.pop(oldest, None)
+    raw = json.dumps(data)
+    _inspect_cache[url] = (ts, raw)
+    canonical = data.get("webpage_url")
+    if isinstance(canonical, str) and canonical != url:
+        try:
+            safe_canonical = validate_safe_url(canonical, check_dns=False)
+            _inspect_cache[safe_canonical] = (ts, raw)
+        except ValueError:
+            pass
+
+
+def _read_inspect_cache(url: str, *, now: float | None = None) -> str | None:
+    hit = _inspect_cache.get(url)
+    if not hit:
+        return None
+    at, raw = hit
+    ts = now if now is not None else time.monotonic()
+    if ts - at > INFO_CACHE_TTL_SECONDS:
+        _inspect_cache.pop(url, None)
+        return None
+    return raw
+
+
+def _write_private_temp_info(work_dir: Path, raw_json: str) -> Path | None:
+    path = work_dir / f".momo-info-{uuid.uuid4().hex}.info.json"
+    try:
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(raw_json)
+        return path
+    except OSError:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
 
 
 def cleanup_expired_jobs() -> None:
@@ -343,13 +449,7 @@ def health(_: None = Depends(verify_auth)) -> dict[str, object]:
     }
 
 
-@app.post("/api/inspect")
-async def inspect_media(body: InspectRequest, _: None = Depends(verify_auth)) -> dict[str, object]:
-    try:
-        safe_url = validate_safe_url(body.url)
-    except ValueError as err:
-        raise HTTPException(status_code=400, detail=str(err)) from None
-
+async def _execute_inspect(safe_url: str) -> dict[str, object]:
     yt_dlp = shutil.which("yt-dlp")
     if not yt_dlp:
         raise HTTPException(status_code=503, detail="yt-dlp is not installed on this server.")
@@ -369,7 +469,6 @@ async def inspect_media(body: InspectRequest, _: None = Depends(verify_auth)) ->
         "--skip-download",
         playlist_flag,
     ]
-    import json
 
     # Fast YouTube single-video path matching Android Test 2 (falls back when HD+audio missing).
     if not is_playlist and _is_youtube_host(safe_url):
@@ -383,7 +482,8 @@ async def inspect_media(body: InspectRequest, _: None = Depends(verify_auth)) ->
             if fast_proc.returncode == 0:
                 candidate = json.loads(f_out.decode("utf-8"))
                 if _youtube_fast_usable(candidate):
-                    return {"json": candidate}
+                    _remember_inspect(safe_url, candidate)
+                    return candidate
         except (asyncio.TimeoutError, ValueError, UnicodeDecodeError):
             if fast_proc.returncode is None:
                 fast_proc.kill()
@@ -418,7 +518,158 @@ async def inspect_media(body: InspectRequest, _: None = Depends(verify_auth)) ->
         msg = _friendly_inspect_error(stderr.decode("utf-8", errors="ignore"))
         raise HTTPException(status_code=400, detail=msg)
 
-    return {"json": json.loads(stdout.decode("utf-8"))}
+    parsed = json.loads(stdout.decode("utf-8"))
+    if not is_playlist:
+        _remember_inspect(safe_url, parsed)
+    return parsed
+
+
+@app.post("/api/inspect")
+async def inspect_media(
+    body: InspectRequest,
+    request: Request,
+    _: None = Depends(verify_auth),
+) -> dict[str, object]:
+    if not _check_rate_limit(_client_ip(request)):
+        raise HTTPException(status_code=429, detail="Too many requests. Please wait a moment.")
+    try:
+        safe_url = validate_safe_url(body.url)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from None
+
+    cached = _read_inspect_cache(safe_url)
+    if cached:
+        return {"json": json.loads(cached)}
+
+    task = _pending_inspections.get(safe_url)
+    if task is None:
+        task = asyncio.create_task(_execute_inspect(safe_url))
+        _pending_inspections[safe_url] = task
+
+        def _clear_pending(done: asyncio.Task[dict[str, object]], key: str = safe_url) -> None:
+            if _pending_inspections.get(key) is done:
+                _pending_inspections.pop(key, None)
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(_clear_pending)
+    data = await asyncio.shield(task)
+    return {"json": data}
+
+
+async def _exec_download_attempt(
+    job: Job,
+    work_dir: Path,
+    yt_dlp: str,
+    req: DownloadRequestBody,
+    container: str,
+    format_id: str,
+    subtitle_lang: str,
+    info_json_path: Path | None,
+) -> tuple[int, Path | None, str]:
+    args = [yt_dlp]
+    if info_json_path is not None:
+        args += ["--load-info-json", str(info_json_path)]
+    args += [
+        "--newline",
+        "--progress",
+        "--no-warnings",
+        "--no-playlist",
+        "--geo-bypass",
+        "--continue",
+        "--socket-timeout",
+        "20",
+        "--buffer-size",
+        "16M",
+        "--http-chunk-size",
+        "10M",
+        "--restrict-filenames",
+        "--concurrent-fragments",
+        "16",
+        "--retries",
+        "10",
+        "--fragment-retries",
+        "10",
+        "--progress-template",
+        "download:MOMO|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s",
+        "--print",
+        "after_move:MOMO_FILE|%(filepath)s",
+        "-o",
+        str(work_dir / "%(title).120s [%(id)s].%(ext)s"),
+    ]
+
+    if shutil.which("aria2c"):
+        args += ["--downloader", "aria2c", "--downloader-args", "aria2c:-x 8 -s 8 -k 1M"]
+
+    if req.kind == "audio":
+        fmt = format_id[3:] if format_id.startswith("id:") else "bestaudio/best"
+        args += ["-f", fmt, "-x", "--audio-format", container, "--audio-quality", "0"]
+    else:
+        args += ["-f", build_video_selector(format_id), "--merge-output-format", container]
+
+    if req.embedMetadata:
+        args.append("--embed-metadata")
+    if req.embedThumbnail and container in {"mp4", "mkv", "mp3", "m4a", "flac", "opus"}:
+        args.append("--embed-thumbnail")
+    if req.embedSubtitles and req.kind == "video":
+        args += ["--write-auto-subs", "--write-subs", "--sub-langs", subtitle_lang, "--embed-subs"]
+
+    if info_json_path is None:
+        args += ["--", job.url]
+
+    proc = await asyncio.create_subprocess_exec(
+        *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    job.proc = proc
+    final_file: Path | None = None
+    last_err = ""
+
+    assert proc.stdout is not None and proc.stderr is not None
+
+    async def read_err() -> None:
+        nonlocal last_err
+        async for raw in proc.stderr:
+            line = raw.decode("utf-8", errors="ignore").strip()
+            if line:
+                last_err = line
+
+    err_task = asyncio.create_task(read_err())
+    async for raw in proc.stdout:
+        line = raw.decode("utf-8", errors="ignore").strip()
+        if line.startswith("MOMO_FILE|"):
+            candidate = Path(line.split("|", 1)[1].strip()).resolve()
+            if candidate.is_relative_to(work_dir) and candidate.is_file() and candidate.stat().st_size > 0:
+                final_file = candidate
+            continue
+        parsed = parse_progress_line(line)
+        if parsed:
+            job.progress = float(parsed["progress"])
+            job.speed = parsed["speed"]  # type: ignore[assignment]
+            job.eta = parsed["eta"]  # type: ignore[assignment]
+            job.downloaded_bytes = parsed["downloadedBytes"]  # type: ignore[assignment]
+            job.total_bytes = parsed["totalBytes"]  # type: ignore[assignment]
+            if job.progress >= 99.5:
+                job.status = "merging"
+        elif "[Merger]" in line or "[ExtractAudio]" in line or "[EmbedThumbnail]" in line:
+            job.status = "merging"
+
+    rc = await proc.wait()
+    await err_task
+    job.proc = None
+
+    if rc == 0 and final_file is None:
+        files = [
+            p for p in work_dir.iterdir()
+            if p.is_file()
+            and p.stat().st_size > 0
+            and not p.name.startswith(".momo-info-")
+            and not p.name.endswith((".part", ".ytdl", ".temp"))
+        ]
+        if files:
+            final_file = max(files, key=lambda p: p.stat().st_size).resolve()
+    return rc, final_file, last_err
 
 
 async def _run_job(job: Job, req: DownloadRequestBody, container: str, format_id: str, subtitle_lang: str) -> None:
@@ -434,111 +685,46 @@ async def _run_job(job: Job, req: DownloadRequestBody, container: str, format_id
             job.error = "yt-dlp is not installed on this server."
             return
 
-        args = [
-            yt_dlp,
-            "--newline",
-            "--progress",
-            "--no-warnings",
-            "--no-playlist",
-            "--geo-bypass",
-            "--continue",
-            "--socket-timeout",
-            "20",
-            "--buffer-size",
-            "16M",
-            "--http-chunk-size",
-            "10M",
-            "--restrict-filenames",
-            "--concurrent-fragments",
-            "16",
-            "--retries",
-            "10",
-            "--fragment-retries",
-            "10",
-            "--progress-template",
-            "download:MOMO|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s",
-            "--print",
-            "after_move:MOMO_FILE|%(filepath)s",
-            "-o",
-            str(work_dir / "%(title).120s [%(id)s].%(ext)s"),
-        ]
-
-        if shutil.which("aria2c"):
-            args += ["--downloader", "aria2c", "--downloader-args", "aria2c:-x 8 -s 8 -k 1M"]
-
-        if req.kind == "audio":
-            fmt = format_id[3:] if format_id.startswith("id:") else "bestaudio/best"
-            args += ["-f", fmt, "-x", "--audio-format", container, "--audio-quality", "0"]
-        else:
-            args += ["-f", build_video_selector(format_id), "--merge-output-format", container]
-
-        if req.embedMetadata:
-            args.append("--embed-metadata")
-        if req.embedThumbnail and container in {"mp4", "mkv", "mp3", "m4a", "flac", "opus"}:
-            args.append("--embed-thumbnail")
-        if req.embedSubtitles and req.kind == "video":
-            args += ["--write-auto-subs", "--write-subs", "--sub-langs", subtitle_lang, "--embed-subs"]
-
-        args += ["--", job.url]
-
-        proc = await asyncio.create_subprocess_exec(
-            *args,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        job.proc = proc
-        final_file: Path | None = None
-        last_err = ""
-
-        assert proc.stdout is not None and proc.stderr is not None
-
-        async def read_err() -> None:
-            nonlocal last_err
-            async for raw in proc.stderr:
-                line = raw.decode("utf-8", errors="ignore").strip()
-                if line:
-                    last_err = line
-
-        err_task = asyncio.create_task(read_err())
-        async for raw in proc.stdout:
-            line = raw.decode("utf-8", errors="ignore").strip()
-            if line.startswith("MOMO_FILE|"):
-                candidate = Path(line.split("|", 1)[1].strip()).resolve()
-                if candidate.is_relative_to(work_dir) and candidate.is_file():
-                    final_file = candidate
-                continue
-            parsed = parse_progress_line(line)
-            if parsed:
-                job.progress = float(parsed["progress"])
-                job.speed = parsed["speed"]  # type: ignore[assignment]
-                job.eta = parsed["eta"]  # type: ignore[assignment]
-                job.downloaded_bytes = parsed["downloadedBytes"]  # type: ignore[assignment]
-                job.total_bytes = parsed["totalBytes"]  # type: ignore[assignment]
-                if job.progress >= 99.5:
-                    job.status = "merging"
-            elif "[Merger]" in line or "[ExtractAudio]" in line or "[EmbedThumbnail]" in line:
-                job.status = "merging"
-
-        rc = await proc.wait()
-        await err_task
-        job.proc = None
+        cached_raw = _read_inspect_cache(job.url)
+        info_path = _write_private_temp_info(work_dir, cached_raw) if cached_raw else None
+        try:
+            rc, final_file, last_err = await _exec_download_attempt(
+                job, work_dir, yt_dlp, req, container, format_id, subtitle_lang, info_path
+            )
+        finally:
+            if info_path is not None:
+                info_path.unlink(missing_ok=True)
 
         if job.status == "cancelled":
             shutil.rmtree(work_dir, ignore_errors=True)
             return
 
-        if rc == 0:
-            if final_file is None:
-                files = [p for p in work_dir.iterdir() if p.is_file() and not p.name.endswith((".part", ".ytdl"))]
-                if files:
-                    final_file = max(files, key=lambda p: p.stat().st_size).resolve()
-            if final_file and final_file.is_relative_to(work_dir):
-                job.file_path = final_file
-                job.status = "completed"
-                job.progress = 100.0
-                job.speed = None
-                job.eta = None
+        # Expired CDN URL or empty result from cached metadata: evict and retry once directly.
+        if (rc != 0 or final_file is None) and info_path is not None:
+            _inspect_cache.pop(job.url, None)
+            job.status = "downloading"
+            job.progress = 0.0
+            job.speed = None
+            job.eta = None
+            job.downloaded_bytes = None
+            job.total_bytes = None
+            rc, final_file, last_err = await _exec_download_attempt(
+                job, work_dir, yt_dlp, req, container, format_id, subtitle_lang, None
+            )
+            if job.status == "cancelled":
+                shutil.rmtree(work_dir, ignore_errors=True)
                 return
+
+        if rc == 0 and final_file and final_file.is_relative_to(work_dir):
+            size = final_file.stat().st_size
+            job.file_path = final_file
+            job.status = "completed"
+            job.progress = 100.0
+            job.speed = None
+            job.eta = None
+            job.downloaded_bytes = size
+            job.total_bytes = size
+            return
 
         job.status = "failed"
         job.speed = None
@@ -547,7 +733,13 @@ async def _run_job(job: Job, req: DownloadRequestBody, container: str, format_id
 
 
 @app.post("/api/downloads")
-async def create_download(body: DownloadRequestBody, _: None = Depends(verify_auth)) -> dict[str, str]:
+async def create_download(
+    body: DownloadRequestBody,
+    request: Request,
+    _: None = Depends(verify_auth),
+) -> dict[str, str]:
+    if not _check_rate_limit(_client_ip(request)):
+        raise HTTPException(status_code=429, detail="Too many requests. Please wait a moment.")
     cleanup_expired_jobs()
     try:
         safe_url = validate_safe_url(body.url)

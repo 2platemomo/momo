@@ -13,4 +13,4 @@ ENV MOMO_WORK_DIR=/tmp/momo-jobs
 EXPOSE 8080
 USER momo
 
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8080"]
+CMD ["sh", "-c", "exec uvicorn main:app --host 0.0.0.0 --port ${PORT:-8080}"]

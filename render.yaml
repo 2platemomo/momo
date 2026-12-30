@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: momo-api
+    runtime: docker
+    dockerfilePath: ./server/Dockerfile
+    dockerContext: ./server
+    healthCheckPath: /health
+    plan: free
+    envVars:
+      - key: MOMO_ALLOWED_ORIGINS
+        value: https://momo-video.pages.dev
+      - key: MOMO_JOB_TTL_SECONDS
+        value: "600"
+      - key: MOMO_MAX_JOBS
+        value: "2"
+      - key: MOMO_RATE_LIMIT_PER_MIN
+        value: "30"
+      - key: MOMO_TRUST_PROXY_HEADERS
+        value: "true"
+      # Optional: set privately in the host dashboard (never commit secrets).
+      - key: MOMO_API_KEY
+        sync: false

@@ -98,6 +98,34 @@ class BackendSecurityTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             handler.redirect_request(req, None, 302, "Found", {}, "http://127.0.0.1/secret")
 
+    def test_inspect_cache_respects_ttl_and_skips_live(self):
+        main._inspect_cache.clear()
+        sample = {
+            "id": "v1",
+            "webpage_url": "https://www.youtube.com/watch?v=v1",
+            "formats": [{"format_id": "18", "ext": "mp4"}],
+        }
+        main._remember_inspect("https://youtu.be/v1", sample, now=100.0)
+        self.assertIsNotNone(main._read_inspect_cache("https://youtu.be/v1", now=200.0))
+        self.assertIsNotNone(main._read_inspect_cache("https://www.youtube.com/watch?v=v1", now=200.0))
+        self.assertIsNone(main._read_inspect_cache("https://youtu.be/v1", now=500.0))
+
+        live = {"id": "live1", "is_live": True, "formats": [{"format_id": "91"}]}
+        main._remember_inspect("https://youtu.be/live1", live, now=100.0)
+        self.assertIsNone(main._read_inspect_cache("https://youtu.be/live1", now=101.0))
+
+    def test_rate_limit_sliding_window(self):
+        main._rate_buckets.clear()
+        orig = main.RATE_LIMIT_PER_MIN
+        main.RATE_LIMIT_PER_MIN = 2
+        try:
+            self.assertTrue(main._check_rate_limit("203.0.113.1", now=10.0))
+            self.assertTrue(main._check_rate_limit("203.0.113.1", now=20.0))
+            self.assertFalse(main._check_rate_limit("203.0.113.1", now=30.0))
+            self.assertTrue(main._check_rate_limit("203.0.113.1", now=71.0))
+        finally:
+            main.RATE_LIMIT_PER_MIN = orig
+
 
 if __name__ == "__main__":
     unittest.main()

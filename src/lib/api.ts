@@ -261,8 +261,23 @@ function readCurrentSettingsSync(): AppSettings {
   return { ...DEFAULT_SETTINGS, ...readLocal<Partial<AppSettings>>(STORAGE_KEYS.settings, {}) };
 }
 
+const DEFAULT_BACKEND_API_URL =
+  typeof import.meta !== 'undefined' && import.meta.env?.VITE_DEFAULT_BACKEND_URL
+    ? String(import.meta.env.VITE_DEFAULT_BACKEND_URL).trim()
+    : '';
+
+function getEffectiveBackendSettings(settings: AppSettings): AppSettings {
+  const userUrl = (settings.backendApiUrl ?? '').trim();
+  if (userUrl) return settings;
+  // Keep Android on its embedded standalone engine unless the user explicitly sets a backend URL.
+  if (!DEFAULT_BACKEND_API_URL || isAndroidNative()) return settings;
+  // Never forward a user's personal API key to the build-time default backend.
+  return { ...settings, backendApiUrl: DEFAULT_BACKEND_API_URL, backendApiKey: '' };
+}
+
 function hasConfiguredBackend(settings: AppSettings): boolean {
-  return Boolean(settings.backendApiUrl?.trim()) && validateBackendApiUrl(settings.backendApiUrl ?? '').ok;
+  const effective = getEffectiveBackendSettings(settings);
+  return Boolean(effective.backendApiUrl?.trim()) && validateBackendApiUrl(effective.backendApiUrl ?? '').ok;
 }
 
 export async function getEngineStatus(): Promise<EngineStatus> {
@@ -284,8 +299,9 @@ export async function getEngineStatus(): Promise<EngineStatus> {
     }
   }
   if (hasConfiguredBackend(settings)) {
+    const effective = getEffectiveBackendSettings(settings);
     try {
-      return await testBackendHealth(settings);
+      return await testBackendHealth(effective);
     } catch {
       return {
         ytDlp: { name: 'yt-dlp', available: false },
@@ -315,7 +331,7 @@ export async function upgradeYtDlp(): Promise<string> {
   }
   const settings = readCurrentSettingsSync();
   if (hasConfiguredBackend(settings)) {
-    const status = await testBackendHealth(settings);
+    const status = await testBackendHealth(getEffectiveBackendSettings(settings));
     return status.ytDlp.version
       ? `Connected to backend API (yt-dlp ${status.ytDlp.version}).`
       : 'Connected to backend API.';
@@ -373,7 +389,7 @@ export async function inspectUrl(rawUrl: string, browser = false): Promise<Media
       return parseYtDlpJsonToMediaInfo(url, json);
     }
     if (hasConfiguredBackend(settings)) {
-      return inspectViaBackend(url, settings);
+      return inspectViaBackend(url, getEffectiveBackendSettings(settings));
     }
     return null as unknown as MediaInfo;
   };
@@ -545,7 +561,7 @@ export async function startDownload(request: DownloadRequest): Promise<DownloadT
 
   // Configured backend API (iOS, Web, or optional Android remote mode).
   if (hasConfiguredBackend(settings)) {
-    const boundSettings: AppSettings = { ...settings };
+    const boundSettings: AppSettings = { ...getEffectiveBackendSettings(settings) };
     const { jobId } = await startBackendDownload(safeRequest, boundSettings);
     backendJobSettings.set(jobId, boundSettings);
     const task: DownloadTask = {
@@ -801,7 +817,7 @@ async function fetchSubscriptionXml(feedUrl: string, existingId?: string): Promi
     const res = await MomoEngine.fetchFeed({ url: checked.url });
     xml = res.xml;
   } else if (hasConfiguredBackend(settings)) {
-    xml = await fetchFeedViaBackend(checked.url, settings);
+    xml = await fetchFeedViaBackend(checked.url, getEffectiveBackendSettings(settings));
   } else {
     const res = await fetch(checked.url);
     if (!res.ok) throw new Error(`Feed returned HTTP ${res.status}.`);
