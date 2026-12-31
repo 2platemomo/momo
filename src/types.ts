@@ -4,6 +4,7 @@ export type DownloadStatus =
   | 'queued'
   | 'downloading'
   | 'merging'
+  | 'handedOff'
   | 'completed'
   | 'failed'
   | 'cancelled';
@@ -30,6 +31,7 @@ export interface PlaylistEntry {
 }
 
 export interface MediaInfo {
+  direct?: { kind: MediaKind; ext: string };
   url: string;
   id: string;
   title: string;
@@ -75,8 +77,6 @@ export interface DownloadTask {
   container: string;
   outputDir: string;
   outputPath?: string | null;
-  /** The browser received a download link. Disk saving remains browser-managed. */
-  browserHandoff?: boolean;
   status: DownloadStatus;
   progress: number;
   speed?: string | null;

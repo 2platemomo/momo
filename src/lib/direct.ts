@@ -2,6 +2,7 @@ import { parseYtDlpJsonToMediaInfo } from './mobile';
 import { sanitizeDisplayFilename } from './security';
 import type { DownloadRequest, MediaInfo } from '../types';
 
+export const BLOB_LIMIT = 16 * 1024 * 1024;
 const types: Record<string,string> = { mp4:'video/mp4', webm:'video/webm', mp3:'audio/mpeg', m4a:'audio/mp4' };
 const verified = new Map<string,{ ext:string; size:number; expires:number }>();
 
@@ -24,7 +25,11 @@ export async function inspectDirect(url:string, signal?:AbortSignal):Promise<Med
     if (verified.size >= 50) verified.delete(verified.keys().next().value!);
     verified.set(url,{ext,size,expires:Date.now()+300000});
     const info = parseYtDlpJsonToMediaInfo(url,{title, extractor_key:'Direct',formats:[{ext,filesize:size}]});
-    info.videoFormats[0].filesize = size;
+    const kind = types[ext].startsWith('audio/') ? 'audio' : 'video';
+    info.direct = {kind, ext};
+    const original = kind === 'audio' ? info.audioFormats[0] : info.videoFormats[0];
+    Object.assign(original, {ext, filesize:size, label:'Original', note:'Unmodified source'});
+    if (kind === 'audio') info.videoFormats = [];
     return info;
   } catch { return null; }
   finally { clearTimeout(timer); signal?.removeEventListener('abort',cancel); }
@@ -42,8 +47,10 @@ export async function saveDirect(req:DownloadRequest, item:NonNullable<ReturnTyp
   signal:AbortSignal, progress:(n:number)=>void):Promise<'saved'|'handoff'> {
   const name = sanitizeDisplayFilename(req.title)+'.'+item.ext;
   const picker = (window as Window & {showSaveFilePicker?:Picker}).showSaveFilePicker;
-  if (!picker && item.size > 16*1024*1024) throw new Error("Browser streaming unavailable.");
-  const handle = picker ? await picker.call(window,{suggestedName:name}) : null;
+  const stream = item.size > BLOB_LIMIT;
+  if (!picker && stream) throw new Error("Browser streaming unavailable.");
+  const handle = stream && picker ? await picker.call(window,{suggestedName:name}) : null;
+  if (signal.aborted) throw new DOMException("Cancelled", "AbortError");
   const res = await fetch(req.url,{signal,credentials:'omit',redirect:'error',referrerPolicy:'no-referrer'});
   if (res.status!==200 || !res.body || res.headers.get('content-type')?.split(';')[0]!==types[item.ext] ||
       Number(res.headers.get('content-length'))!==item.size) {
@@ -52,6 +59,7 @@ export async function saveDirect(req:DownloadRequest, item:NonNullable<ReturnTyp
   }
   const reader = res.body.getReader();
   let count=0;
+  const header = new Uint8Array(12);
   const chunks:BlobPart[]=[];
   let writer:FileSystemWritableFileStream|undefined;
   try {
@@ -59,13 +67,23 @@ export async function saveDirect(req:DownloadRequest, item:NonNullable<ReturnTyp
     while (true) {
       const {done,value}=await reader.read();
       if (done) break;
+      if (count<header.length) {
+        header.set(value.subarray(0,header.length-count),count);
+        if (count+value.length>=header.length) {
+          const prefix = String.fromCharCode(...header);
+          const valid = item.ext === 'webm' ? header[0]===26 && header[1]===69 && header[2]===223 && header[3]===163
+            : item.ext === 'mp3' ? prefix.startsWith('ID3') || (header[0]===255 && (header[1]&224)===224)
+            : ['ftyp','moov','mdat','free','wide'].includes(prefix.slice(4,8));
+          if (!valid) throw new Error('Invalid media header.');
+        }
+      }
       count+=value.byteLength;
       if (count>item.size) throw new Error('Unexpected file length.');
       if (writer) await writer.write(value);
       else chunks.push(value);
       progress(count);
     }
-    if (count!==item.size || signal.aborted) throw new Error('Transfer incomplete.');
+    if (count<header.length || count!==item.size || signal.aborted) throw new Error('Transfer incomplete.');
     if (writer && handle) {
       await writer.close();
       if ((await handle.getFile()).size!==count) throw new Error('Saved file size mismatch.');

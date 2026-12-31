@@ -1,0 +1,44 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import { inspectUrl } from '../src/lib/api';
+import { BLOB_LIMIT, directOptions, saveDirect } from '../src/lib/direct';
+import { isActiveStatus, statusLabel } from '../src/lib/format';
+import type { DownloadRequest } from '../src/types';
+
+const url = 'https://example.org/source.mp4';
+const req: DownloadRequest = {url,title:'clip',platform:'Direct',kind:'video',container:'mp4',formatId:'best',
+  embedMetadata:false,embedSubtitles:false,embedThumbnail:false};
+const item = {size:16,ext:'mp4',expires:Date.now()+10000};
+afterEach(()=>vi.unstubAllGlobals());
+
+it('inspects original files without a backend and keeps conversion opt-in',async()=>{
+  vi.stubGlobal('window',{localStorage:{getItem:()=>null}});
+  const fetcher=vi.fn(async()=>new Response(null,{headers:{'Content-Type':'video/mp4','Content-Length':'16'}}));
+  vi.stubGlobal('fetch',fetcher);
+  expect((await inspectUrl(url)).direct).toEqual({kind:'video',ext:'mp4'});
+  await inspectUrl(url);
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  expect(directOptions(req)?.size).toBe(16);
+  expect(directOptions({...req,embedMetadata:true})).toBeNull();
+  expect(directOptions({...req,container:'webm'})).toBeNull();
+});
+
+it.each(['0000ftyp0000','<html>bad</html>'])('rejects incomplete or invalid data %s',async body=>{
+  const picker=vi.fn();
+  vi.stubGlobal('window',{showSaveFilePicker:picker});
+  vi.stubGlobal('fetch',async()=>new Response(body,{headers:{'Content-Type':'video/mp4','Content-Length':'16'}}));
+  await expect(saveDirect(req,item,new AbortController().signal,()=>{})).rejects.toThrow(/incomplete|header/);
+  expect(picker).not.toHaveBeenCalled();
+});
+
+it('never buffers oversized files without streaming support',async()=>{
+  vi.stubGlobal('window',{});
+  const fetcher=vi.fn();
+  vi.stubGlobal('fetch',fetcher);
+  await expect(saveDirect(req,{...item,size:BLOB_LIMIT+1},new AbortController().signal,()=>{})).rejects.toThrow(/streaming/);
+  expect(fetcher).not.toHaveBeenCalled();
+});
+
+it('keeps browser handoff distinct from verified completion',()=>{
+  expect(statusLabel('handedOff')).toBe('Sent to browser');
+  expect(isActiveStatus('handedOff')).toBe(false);
+});

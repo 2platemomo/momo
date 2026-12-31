@@ -89,7 +89,8 @@ export function DownloadView({
   }, [settings.embedThumbnail, settings.embedMetadata, settings.embedSubtitles]);
 
   useEffect(() => {
-    setContainer(kind === 'video' ? settings.defaultVideoContainer : settings.defaultAudioFormat);
+    setContainer(inspected?.direct?.kind === kind ? inspected.direct.ext :
+      kind === 'video' ? settings.defaultVideoContainer : settings.defaultAudioFormat);
     if (inspected) {
       const list = kind === 'video' ? inspected.videoFormats : inspected.audioFormats;
       setSelectedFormatId(list[0]?.formatId ?? (kind === 'video' ? 'best' : 'bestaudio'));
@@ -143,6 +144,16 @@ export function DownloadView({
       inspection.current = new AbortController();
       const info = await onInspect(target, browser, inspection.current.signal);
       if (current !== revision.current) return;
+      if (info.direct) {
+        setKind(info.direct.kind);
+        setEmbedMetadata(false);
+        setEmbedSubtitles(false);
+        setEmbedThumbnail(false);
+      } else {
+        setEmbedMetadata(settings.embedMetadata);
+        setEmbedSubtitles(settings.embedSubtitles);
+        setEmbedThumbnail(settings.embedThumbnail);
+      }
       setInspected(info);
       // Always default to highest possible quality available ('best') first.
       const preferred =
@@ -550,6 +561,7 @@ export function DownloadView({
                   <button
                     type="button"
                     aria-pressed={kind === 'video'}
+                    disabled={inspected.direct?.kind === 'audio'}
                     onClick={() => setKind('video')}
                     className="btn-ghost"
                     style={{
@@ -622,8 +634,8 @@ export function DownloadView({
                 </div>
               </div>
 
-              {inspected.platform === 'Direct' && (
-                <p className="text-xs">For direct saving, select the original format and turn off metadata, cover art and subtitles. Other options use the server.</p>
+              {inspected.direct && (
+                <p className="text-xs">Original files save directly where supported. Conversion and added metadata use the server.</p>
               )}
               {/* Post-processing toggles */}
               <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
@@ -720,7 +732,7 @@ export function DownloadView({
             </h2>
             <div ref={statusRegionRef} tabIndex={-1} aria-live="polite" className="sr-only">
               {queue.length > 0
-                ? `${queue[0].title} is ${(queue[0].browserHandoff ? 'sent to browser' : statusLabel(queue[0].status))}`
+                ? `${queue[0].title} is ${statusLabel(queue[0].status)}`
                 : 'Queue is empty'}
             </div>
           </div>
@@ -767,7 +779,7 @@ export function DownloadView({
                     <div className="min-w-0 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="status-chip" data-tone={tone}>
-                          {task.browserHandoff ? 'Sent to browser' : statusLabel(task.status)}
+                          {statusLabel(task.status)}
                         </span>
                         <span className="font-mono text-xs" style={{ color: 'var(--ink-muted)' }}>
                           {task.platform} · {task.formatLabel}
@@ -812,7 +824,7 @@ export function DownloadView({
                           <span>Folder</span>
                         </button>
                       )}
-                      {task.status === 'completed' && task.outputPath && (canOpenLocal || task.outputPath.startsWith('https://') || task.outputPath.startsWith('http://')) && (
+                      {(task.status === 'completed' || task.status === 'handedOff') && task.outputPath && (canOpenLocal || task.outputPath.startsWith('https://') || task.outputPath.startsWith('http://')) && (
                         <button
                           type="button"
                           className="btn-secondary"
@@ -843,6 +855,7 @@ export function DownloadView({
                     </div>
                   </div>
 
+                  {task.status !== 'handedOff' && <>
                   <div className="progress-track" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(task.progress)} aria-label={`${task.title} progress`}>
                     <div
                       className="progress-fill"
@@ -868,7 +881,8 @@ export function DownloadView({
                     </span>
                   </div>
 
-                  {task.browserHandoff && (
+                  </>}
+                  {task.status === 'handedOff' && (
                     <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>
                       Check your browser downloads to confirm the file was saved.
                     </p>

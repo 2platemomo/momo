@@ -1,4 +1,4 @@
-import { directOptions, inspectDirect, saveDirect } from './direct';
+import { BLOB_LIMIT, directOptions, inspectDirect, saveDirect } from './direct';
 import { Browser } from '@capacitor/browser';
 import { Clipboard } from '@capacitor/clipboard';
 import type {
@@ -390,17 +390,17 @@ export async function inspectUrl(rawUrl: string, browser = false, signal?: Abort
       const { json } = await MomoEngine.inspectUrl({ url, browser });
       return parseYtDlpJsonToMediaInfo(url, json);
     }
+    if (!isCapacitorNative()) {
+      const direct = await inspectDirect(url,signal);
+      if (direct) return direct;
+    }
     if (hasConfiguredBackend(settings)) {
-      if (!isCapacitorNative()) {
-        const direct = await inspectDirect(url,signal);
-        if (direct) return direct;
-      }
       return inspectViaBackend(url, getEffectiveBackendSettings(settings),signal);
     }
-    return null as unknown as MediaInfo;
+    throw new Error('The MOMO backend is unavailable for this source.');
   };
 
-  if (isTauriRuntime() || isNativeAndroid || hasConfiguredBackend(settings)) {
+  if (!isCapacitorNative() || isTauriRuntime() || isNativeAndroid || hasConfiguredBackend(settings)) {
     // Only deduplicate standard inspections so user-opened player flows never mix with cached ones.
     if (browser) {
       const info = await runInspect();
@@ -527,7 +527,7 @@ export async function startDownload(request: DownloadRequest): Promise<DownloadT
   }
 
   const direct = !isCapacitorNative() && directOptions(safeRequest);
-  if (direct && (typeof (window as Window & {showSaveFilePicker?:unknown}).showSaveFilePicker === 'function' || direct.size <= 16*1024*1024)) {
+  if (direct && (typeof (window as Window & {showSaveFilePicker?:unknown}).showSaveFilePicker === 'function' || direct.size <= BLOB_LIMIT)) {
     const id = 'direct-'+Date.now()+'-'+Math.random().toString(36).slice(2);
     const controller = new AbortController();
     transfers.set(id,controller);
@@ -535,13 +535,15 @@ export async function startDownload(request: DownloadRequest): Promise<DownloadT
       outputDir:'Browser',status:'queued',progress:0,totalBytes:direct.size,createdAt:new Date().toISOString() };
     emitTask(task);
     let last = 0;
+    const startedAt = performance.now();
     void saveDirect(safeRequest,direct,controller.signal,n=>{
       if (controller.signal.aborted || performance.now()-last<120) return;
       last=performance.now();
-      emitTask({...task,status:'downloading',downloadedBytes:n,progress:n*100/direct.size});
+      emitTask({...task,status:'downloading',downloadedBytes:n,progress:n*100/direct.size,
+        speed: (n / Math.max(1,last-startedAt) / 1000).toFixed(2)+' MB/s'});
     }).then(result=>{
-      if (!controller.signal.aborted) emitTask({...task,status:'completed',browserHandoff:result==='handoff',
-        downloadedBytes:direct.size,progress:100,completedAt:new Date().toISOString()});
+      if (!controller.signal.aborted) emitTask({...task,status:result==='handoff'?'handedOff':'completed',
+        downloadedBytes:direct.size,progress:100,completedAt:result==='saved'?new Date().toISOString():null});
     }).catch(err=>{
       if (!controller.signal.aborted) emitTask({...task,status:err.name==='AbortError'?'cancelled':'failed',
         error:err.name==='AbortError'?null:'Could not save the file. Fetch again or enable metadata for server processing.'});
@@ -617,8 +619,7 @@ export async function startDownload(request: DownloadRequest): Promise<DownloadT
         }
         const updated: DownloadTask = {
           ...cur,
-          browserHandoff,
-          status: state.status,
+          status: browserHandoff ? 'handedOff' : state.status,
           progress: state.progress,
           speed: state.speed ?? null,
           eta: state.eta ?? null,
@@ -626,7 +627,7 @@ export async function startDownload(request: DownloadRequest): Promise<DownloadT
           totalBytes: state.totalBytes ?? null,
           outputPath: state.fileUrl ?? cur.outputPath,
           error: state.error ?? null,
-          completedAt: state.status === 'completed' ? new Date().toISOString() : null,
+          completedAt: !browserHandoff && state.status === 'completed' ? new Date().toISOString() : null,
         };
         emitTask(updated);
         if (state.status === 'completed' || state.status === 'failed' || state.status === 'cancelled') {

@@ -66,6 +66,13 @@ export function App() {
   const urlInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
+    if (view !== 'settings' || engine || getRuntimeLabel() !== 'web') return;
+    let active = true;
+    void getEngineStatus().then(value => { if (active) setEngine(value); }).catch(() => {});
+    return () => { active = false; };
+  }, [view, engine]);
+
+  useEffect(() => {
     document.documentElement.setAttribute('data-theme', settings.theme);
   }, [settings.theme]);
 
@@ -80,7 +87,7 @@ export function App() {
       ]);
       if (disposed) return;
       setSettings(loadedSettings);
-      void getEngineStatus().then(value => { if (!disposed) setEngine(value); }).catch(() => {});
+      if (getRuntimeLabel() !== 'web') void getEngineStatus().then(value => { if (!disposed) setEngine(value); }).catch(() => {});
       setQueue(loadedQueue);
       setHistory(loadedHistory);
 

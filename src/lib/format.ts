@@ -77,6 +77,8 @@ export function statusLabel(status: DownloadStatus): string {
       return 'Downloading';
     case 'merging':
       return 'Merging';
+    case 'handedOff':
+      return 'Sent to browser';
     case 'completed':
       return 'Completed';
     case 'failed':
