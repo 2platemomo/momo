@@ -38,7 +38,29 @@ it('never buffers oversized files without streaming support',async()=>{
   expect(fetcher).not.toHaveBeenCalled();
 });
 
-it('keeps browser handoff distinct from verified completion',()=>{
+it('keeps browser handoff distinct from verified completion', () => {
   expect(statusLabel('handedOff')).toBe('Sent to browser');
   expect(isActiveStatus('handedOff')).toBe(false);
+});
+
+it('handles malformed percent-encoding, MIME casing, canonical URLs, and rejects gzip lengths', async () => {
+  vi.stubGlobal('window', { localStorage: { getItem: () => null } });
+  vi.stubGlobal(
+    'fetch',
+    async () =>
+      new Response(null, {
+        headers: { 'Content-Type': 'video/mp4', 'Content-Length': '16', 'Content-Encoding': 'gzip' },
+      })
+  );
+  const { inspectDirect } = await import('../src/lib/direct');
+  expect(await inspectDirect('https://MEDIA.example.org:443/gzip.mp4')).toBeNull();
+
+  vi.stubGlobal(
+    'fetch',
+    async () => new Response(null, { headers: { 'Content-Type': 'VIDEO/MP4; charset=binary', 'Content-Length': '16' } })
+  );
+  const info = await inspectDirect('https://MEDIA.example.org:443/100%.mp4');
+  expect(info?.url).toBe('https://media.example.org/100%.mp4');
+  expect(info?.title).toBe('100%');
+  expect(directOptions({ ...req, url: 'https://media.example.org/100%.mp4' })?.size).toBe(16);
 });

@@ -884,7 +884,9 @@ export function DownloadView({
                   </>}
                   {task.status === 'handedOff' && (
                     <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>
-                      Check your browser downloads to confirm the file was saved.
+                      {task.outputPath?.startsWith('http')
+                        ? 'Check your browser downloads, or click Save if your browser blocked the tab.'
+                        : 'Check your browser downloads to confirm the file was saved.'}
                     </p>
                   )}
 
