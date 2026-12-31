@@ -8,7 +8,6 @@ import type {
   MediaInfo,
   Subscription,
 } from '../types';
-import { detectPlatformFromUrl } from './format';
 import {
   cancelBackendDownload,
   fetchFeedViaBackend,
@@ -190,8 +189,8 @@ function emitTask(task: DownloadTask): void {
   listeners.forEach((fn) => fn(task));
 }
 
-function triggerBrowserFileDownload(fileUrl: string, title: string, container: string): void {
-  if (typeof document === 'undefined' || !isSafeExternalUrl(fileUrl)) return;
+function triggerBrowserFileDownload(fileUrl: string, title: string, container: string): boolean {
+  if (typeof document === 'undefined' || !isSafeExternalUrl(fileUrl)) return false;
   const link = document.createElement('a');
   link.href = fileUrl;
   link.download = `${sanitizeDisplayFilename(title)}.${container}`;
@@ -204,6 +203,7 @@ function triggerBrowserFileDownload(fileUrl: string, title: string, container: s
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
+  return true;
 }
 
 function formatTaskLabel(request: DownloadRequest): string {
@@ -421,54 +421,9 @@ export async function inspectUrl(rawUrl: string, browser = false): Promise<Media
     );
   }
 
-  // Browser Preview Mode — illustrative inspection for web UI demo.
-  const trimmed = checked.url;
-  const platform = detectPlatformFromUrl(trimmed);
-  const parsed = new URL(trimmed);
-  const slug =
-    parsed.searchParams.get('v') ||
-    parsed.pathname.split('/').filter(Boolean).pop() ||
-    'sample-media';
-  const prettyTitle =
-    slug.length <= 14 && !slug.includes('-')
-      ? `${platform} Video · ${slug}`
-      : slug
-          .replace(/[-_]+/g, ' ')
-          .replace(/\b\w/g, (c) => c.toUpperCase())
-          .slice(0, 72);
-
-  await new Promise((r) => setTimeout(r, 220));
-  return {
-    url: trimmed,
-    id: slug.slice(0, 24),
-    title: prettyTitle,
-    uploader: `${platform} Creator`,
-    platform,
-    duration: 248,
-    thumbnail: null,
-    viewCount: null,
-    isPlaylist: parsed.searchParams.has('list'),
-    entries: parsed.searchParams.has('list')
-      ? [
-          { id: '1', title: 'Part 01 — Opening Sequence', url: trimmed, duration: 248 },
-          { id: '2', title: 'Part 02 — Main Breakdown', url: trimmed, duration: 412 },
-          { id: '3', title: 'Part 03 — Final Export', url: trimmed, duration: 196 },
-        ]
-      : [],
-    videoFormats: [
-      { formatId: 'best', label: 'Best available', ext: 'mp4', kind: 'video', height: 2160, fps: 60, filesize: 184_549_376, vcodec: 'vp9', note: 'Highest video + best audio' },
-      { formatId: 'height:2160', label: '2160p 4K', ext: 'mp4', kind: 'video', height: 2160, fps: 60, filesize: 184_549_376, vcodec: 'vp9' },
-      { formatId: 'height:1440', label: '1440p QHD', ext: 'mp4', kind: 'video', height: 1440, fps: 60, filesize: 98_566_144, vcodec: 'av01' },
-      { formatId: 'height:1080', label: '1080p HD', ext: 'mp4', kind: 'video', height: 1080, fps: 60, filesize: 54_525_952, vcodec: 'avc1' },
-      { formatId: 'height:720', label: '720p', ext: 'mp4', kind: 'video', height: 720, fps: 30, filesize: 26_214_400, vcodec: 'avc1' },
-    ],
-    audioFormats: [
-      { formatId: 'id:251', label: '160 kbps OPUS', ext: 'opus', kind: 'audio', abr: 160, filesize: 5_033_164, acodec: 'opus' },
-      { formatId: 'id:140', label: '128 kbps M4A', ext: 'm4a', kind: 'audio', abr: 128, filesize: 4_194_304, acodec: 'mp4a' },
-      { formatId: 'bestaudio', label: '320 kbps MP3', ext: 'mp3', kind: 'audio', abr: 320, filesize: 9_961_472, acodec: 'mp3' },
-    ],
-    subtitles: ['en', 'hi'],
-  };
+  throw new Error(
+    'The MOMO backend is unavailable. Configure an HTTPS backend in Settings or use the desktop or Android app.'
+  );
 }
 
 export async function getQueue(): Promise<DownloadTask[]> {
@@ -617,8 +572,17 @@ export async function startDownload(request: DownloadRequest): Promise<DownloadT
           stopPolling(jobId);
           return;
         }
+        if (state.status === 'completed' && !state.fileUrl) {
+          throw new Error('The backend completed the job without a downloadable file. Please retry.');
+        }
+        const browserHandoff = state.status === 'completed' && Boolean(state.fileUrl) &&
+          !isTauriRuntime() && !isCapacitorNative();
+        if (browserHandoff && !triggerBrowserFileDownload(state.fileUrl!, cur.title, cur.container)) {
+          throw new Error('The browser could not open the download URL.');
+        }
         const updated: DownloadTask = {
           ...cur,
+          browserHandoff,
           status: state.status,
           progress: state.progress,
           speed: state.speed ?? null,
@@ -631,9 +595,6 @@ export async function startDownload(request: DownloadRequest): Promise<DownloadT
         };
         emitTask(updated);
         if (state.status === 'completed' || state.status === 'failed' || state.status === 'cancelled') {
-          if (state.status === 'completed' && state.fileUrl && !isTauriRuntime() && !isCapacitorNative()) {
-            triggerBrowserFileDownload(state.fileUrl, cur.title, cur.container);
-          }
           stopPolling(jobId);
           backendJobSettings.delete(jobId);
           return;
@@ -653,7 +614,7 @@ export async function startDownload(request: DownloadRequest): Promise<DownloadT
         stopPolling(jobId);
       }
     };
-    const initialTimer = window.setTimeout(() => void runPoll(), 1000);
+    const initialTimer = window.setTimeout(() => void runPoll(), 0);
     pollTimers.set(jobId, initialTimer);
     return task;
   }

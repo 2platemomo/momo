@@ -759,7 +759,7 @@ export function DownloadView({
                     <div className="min-w-0 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="status-chip" data-tone={tone}>
-                          {statusLabel(task.status)}
+                          {task.browserHandoff ? 'Sent to browser' : statusLabel(task.status)}
                         </span>
                         <span className="font-mono text-xs" style={{ color: 'var(--ink-muted)' }}>
                           {task.platform} · {task.formatLabel}
@@ -859,6 +859,12 @@ export function DownloadView({
                       {task.eta ? `ETA ${task.eta}` : ''}
                     </span>
                   </div>
+
+                  {task.browserHandoff && (
+                    <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>
+                      Check your browser downloads to confirm the file was saved.
+                    </p>
+                  )}
 
                   {task.error && (
                     <p

@@ -75,6 +75,8 @@ export interface DownloadTask {
   container: string;
   outputDir: string;
   outputPath?: string | null;
+  /** The browser received a download link. Disk saving remains browser-managed. */
+  browserHandoff?: boolean;
   status: DownloadStatus;
   progress: number;
   speed?: string | null;
