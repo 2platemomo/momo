@@ -1,3 +1,4 @@
+import { directOptions, inspectDirect, saveDirect } from './direct';
 import { Browser } from '@capacitor/browser';
 import { Clipboard } from '@capacitor/clipboard';
 import type {
@@ -157,6 +158,7 @@ async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Prom
 
 // Local queue & listener registry for Android native, Backend API (iOS/Web), and browser preview.
 type TaskListener = (task: DownloadTask) => void;
+const transfers = new Map<string,AbortController>();
 const listeners = new Set<TaskListener>();
 const pollTimers = new Map<string, number>();
 const pollGenerations = new Map<string, number>();
@@ -182,7 +184,7 @@ function emitTask(task: DownloadTask): void {
     ? localQueue.map((t) => (t.id === task.id ? task : t))
     : [task, ...localQueue];
   // Persist before notifying listeners so immediate getHistory() reads include this item.
-  if (task.status === 'completed') {
+  if (task.status === 'completed' && isCapacitorNative()) {
     const hist = readLocal<DownloadTask[]>(STORAGE_KEYS.history, []);
     writeLocal(STORAGE_KEYS.history, [task, ...hist.filter((h) => h.id !== task.id)].slice(0, 250));
   }
@@ -367,7 +369,7 @@ export async function saveSettings(settings: AppSettings): Promise<AppSettings> 
   return normalized;
 }
 
-export async function inspectUrl(rawUrl: string, browser = false): Promise<MediaInfo> {
+export async function inspectUrl(rawUrl: string, browser = false, signal?: AbortSignal): Promise<MediaInfo> {
   const checked = validateSafeMediaUrl(rawUrl);
   if (!checked.ok) {
     throw new Error(checked.error);
@@ -389,7 +391,11 @@ export async function inspectUrl(rawUrl: string, browser = false): Promise<Media
       return parseYtDlpJsonToMediaInfo(url, json);
     }
     if (hasConfiguredBackend(settings)) {
-      return inspectViaBackend(url, getEffectiveBackendSettings(settings));
+      if (!isCapacitorNative()) {
+        const direct = await inspectDirect(url,signal);
+        if (direct) return direct;
+      }
+      return inspectViaBackend(url, getEffectiveBackendSettings(settings),signal);
     }
     return null as unknown as MediaInfo;
   };
@@ -401,15 +407,21 @@ export async function inspectUrl(rawUrl: string, browser = false): Promise<Media
       writeInspectCache(url, info);
       return info;
     }
+    if (signal?.aborted) throw new Error("Cancelled");
     const pending = pendingInspections.get(url);
     if (pending) return pending;
     const request = runInspect();
     pendingInspections.set(url, request);
+    const discard = () => {
+      if (pendingInspections.get(url) === request) pendingInspections.delete(url);
+    };
+    signal?.addEventListener('abort', discard);
     try {
       const info = await request;
       if (pendingInspections.get(url) === request) writeInspectCache(url, info);
       return info;
     } finally {
+      signal?.removeEventListener("abort", discard);
       if (pendingInspections.get(url) === request) pendingInspections.delete(url);
     }
   }
@@ -512,6 +524,29 @@ export async function startDownload(request: DownloadRequest): Promise<DownloadT
       emitTask(failed);
       return failed;
     }
+  }
+
+  const direct = !isCapacitorNative() && directOptions(safeRequest);
+  if (direct && (typeof (window as Window & {showSaveFilePicker?:unknown}).showSaveFilePicker === 'function' || direct.size <= 16*1024*1024)) {
+    const id = 'direct-'+Date.now()+'-'+Math.random().toString(36).slice(2);
+    const controller = new AbortController();
+    transfers.set(id,controller);
+    const task:DownloadTask = { ...safeRequest,id,formatLabel,request:safeRequest,
+      outputDir:'Browser',status:'queued',progress:0,totalBytes:direct.size,createdAt:new Date().toISOString() };
+    emitTask(task);
+    let last = 0;
+    void saveDirect(safeRequest,direct,controller.signal,n=>{
+      if (controller.signal.aborted || performance.now()-last<120) return;
+      last=performance.now();
+      emitTask({...task,status:'downloading',downloadedBytes:n,progress:n*100/direct.size});
+    }).then(result=>{
+      if (!controller.signal.aborted) emitTask({...task,status:'completed',browserHandoff:result==='handoff',
+        downloadedBytes:direct.size,progress:100,completedAt:new Date().toISOString()});
+    }).catch(err=>{
+      if (!controller.signal.aborted) emitTask({...task,status:err.name==='AbortError'?'cancelled':'failed',
+        error:err.name==='AbortError'?null:'Could not save the file. Fetch again or enable metadata for server processing.'});
+    }).finally(()=>transfers.delete(id));
+    return task;
   }
 
   // Configured backend API (iOS, Web, or optional Android remote mode).
@@ -633,6 +668,7 @@ export async function cancelDownload(id: string): Promise<void> {
     return tauriInvoke<void>('cancel_download', { id });
   }
   stopPolling(id);
+  transfers.get(id)?.abort();
 
   if (isAndroidNative() && id.startsWith('android-')) {
     await MomoEngine.cancelDownload({ id }).catch(() => {});
@@ -683,7 +719,7 @@ export async function getHistory(): Promise<DownloadTask[]> {
   if (isTauriRuntime()) {
     return tauriInvoke<DownloadTask[]>('get_history');
   }
-  return readLocal<DownloadTask[]>(STORAGE_KEYS.history, []);
+  return isCapacitorNative() ? readLocal<DownloadTask[]>(STORAGE_KEYS.history, []) : [];
 }
 
 export async function removeHistoryItem(id: string): Promise<void> {

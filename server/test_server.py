@@ -127,5 +127,25 @@ class BackendSecurityTests(unittest.TestCase):
             main.RATE_LIMIT_PER_MIN = orig
 
 
+    def test_single_video_and_signed_query(self):
+        self.assertFalse(main._is_likely_playlist("https://www.youtube.com/watch?v=abc&list=xyz"))
+        self.assertTrue(main._is_likely_playlist("https://www.youtube.com/playlist?list=xyz"))
+        signed="https://www.instagram.com/reel/a/?sig=123&igsh=abc"
+        self.assertEqual(main.normalize_url(signed),signed)
+        self.assertEqual(main.normalize_url("https://www.facebook.com/watch/?v=9&fbclid=x"),"https://www.facebook.com/watch/?v=9")
+
+    def test_session_scope(self):
+        url = "https://example.org/file"
+        self.assertNotEqual(main._cache_key("a",url), main._cache_key("b",url))
+        self.assertNotEqual(main._cache_key("",url), main._cache_key("",url))
+        self.assertEqual(main._cache_key("a",url), main._cache_key("a",url))
+
+    def test_metadata_redaction(self):
+        data=main.public_metadata({"formats":[{"height":720,"url":"private","http_headers":{"Cookie":"private"}}],"cookies":"private"})
+        self.assertNotIn("private",str(data))
+        self.assertEqual(data["json"]["formats"],[{"height":720}])
+        self.assertNotIn("private",main._friendly_inspect_error("Error https://example.com/private"))
+
+
 if __name__ == "__main__":
     unittest.main()

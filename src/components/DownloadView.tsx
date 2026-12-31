@@ -43,7 +43,7 @@ interface DownloadViewProps {
   engine: EngineStatus | null;
   queue: DownloadTask[];
   urlInputRef: React.RefObject<HTMLInputElement | null>;
-  onInspect: (url: string, browser?: boolean) => Promise<MediaInfo>;
+  onInspect: (url: string, browser?: boolean, signal?: AbortSignal) => Promise<MediaInfo>;
   onStartDownload: (request: DownloadRequest) => Promise<void>;
   onCancel: (id: string) => Promise<void>;
   onRetry: (id: string) => Promise<void>;
@@ -100,6 +100,7 @@ export function DownloadView({
   const canOpenLocal = canOpenFiles();
   const hasFinished = queue.some((t) => !isActiveStatus(t.status));
 
+  const inspection = useRef<AbortController | null>(null);
   const revision = useRef(0);
   const [slow, setSlow] = useState(false);
   const [playerPending, setPlayerPending] = useState(false);
@@ -114,6 +115,7 @@ export function DownloadView({
 
 
   function changeLink(value: string) {
+    inspection.current?.abort();
     revision.current++;
     setUrl(value);
     setUrlError(null);
@@ -124,6 +126,7 @@ export function DownloadView({
 
   async function handleInspect(e?: React.FormEvent, explicitUrl?: string, browser = false) {
     e?.preventDefault();
+    if (inspecting && !explicitUrl && !browser) return;
     const target = (explicitUrl ?? url).trim();
     if (!isValidHttpUrl(target)) {
       setUrlError('Enter a valid video, audio, or playlist URL starting with https:// or http://.');
@@ -136,7 +139,9 @@ export function DownloadView({
     setInspecting(true);
     setPlayerPending(browser);
     try {
-      const info = await onInspect(target, browser);
+      inspection.current?.abort();
+      inspection.current = new AbortController();
+      const info = await onInspect(target, browser, inspection.current.signal);
       if (current !== revision.current) return;
       setInspected(info);
       // Always default to highest possible quality available ('best') first.
@@ -188,7 +193,7 @@ export function DownloadView({
   }
 
   async function handleQueueDownload(overrideUrl?: string, overrideTitle?: string, overrideDuration?: number | null) {
-    if (!inspected) return;
+    if (!inspected || starting) return;
     setStarting(true);
     setUrlError(null);
     try {
@@ -617,6 +622,9 @@ export function DownloadView({
                 </div>
               </div>
 
+              {inspected.platform === 'Direct' && (
+                <p className="text-xs">For direct saving, select the original format and turn off metadata, cover art and subtitles. Other options use the server.</p>
+              )}
               {/* Post-processing toggles */}
               <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                 <div className="flex flex-wrap items-center gap-4 text-sm" style={{ color: 'var(--ink-secondary)' }}>
@@ -712,7 +720,7 @@ export function DownloadView({
             </h2>
             <div ref={statusRegionRef} tabIndex={-1} aria-live="polite" className="sr-only">
               {queue.length > 0
-                ? `${queue[0].title} is ${statusLabel(queue[0].status)}`
+                ? `${queue[0].title} is ${(queue[0].browserHandoff ? 'sent to browser' : statusLabel(queue[0].status))}`
                 : 'Queue is empty'}
             </div>
           </div>

@@ -12,6 +12,8 @@ Security features:
 from __future__ import annotations
 
 import asyncio
+import sys
+import importlib.metadata
 import hashlib
 import hmac
 import ipaddress
@@ -62,7 +64,8 @@ WORK_ROOT.mkdir(parents=True, exist_ok=True)
 def _is_blocked_ip(ip_str: str) -> bool:
     ip = ipaddress.ip_address(ip_str)
     return (
-        ip.is_private
+        not ip.is_global
+        or ip.is_private
         or ip.is_loopback
         or ip.is_link_local
         or ip.is_multicast
@@ -149,8 +152,28 @@ def build_video_selector(format_id: str) -> str:
 
 
 def _is_likely_playlist(url: str) -> bool:
-    lower = url.lower()
-    return "list=" in lower or "/playlist" in lower or "/channel/" in lower or "/@" in lower
+    parsed = urllib.parse.urlsplit(url)
+    path = parsed.path.lower()
+    if _is_youtube_host(url):
+        if parsed.hostname == 'youtu.be' or path.startswith(('/shorts/', '/live/', '/embed/')) or (
+            path == '/watch' and urllib.parse.parse_qs(parsed.query).get('v')
+        ):
+            return False
+    return 'list' in urllib.parse.parse_qs(parsed.query) or path.startswith(('/playlist', '/channel/', '/@'))
+
+
+def normalize_url(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname or ''
+    if host not in {'www.instagram.com','instagram.com','www.facebook.com','facebook.com',
+                    'm.facebook.com','youtu.be','www.youtube.com','youtube.com'}:
+        return url
+    parts = parsed.query.split('&')
+    tracking = {'utm_source','utm_medium','utm_campaign','fbclid','igsh','igshid','si'}
+    if any(part.partition('=')[0] not in tracking | {'v','list','t','index'} for part in parts):
+        return url
+    query = '&'.join(part for part in parts if part.partition('=')[0] not in tracking)
+    return parsed._replace(query=query).geturl()
 
 
 def _is_youtube_host(url: str) -> bool:
@@ -193,7 +216,13 @@ def _friendly_inspect_error(stderr: str) -> str:
         return "The site requires access or login. Only public videos can be inspected."
     if "Failed to parse JSON" in text and "<" in text:
         return "The site returned a web page instead of video details. Check the link or try again later."
-    return text.splitlines()[-1][:240]
+    if "429" in lower:
+        return "Source rate limit reached. Try again later."
+    if "sign in" in lower or "not a bot" in lower or "private video" in lower:
+        return "Source requires login or verification. Use a public link."
+    if "unsupported url" in lower:
+        return "This source or link type is unsupported."
+    return "Media unavailable. Check public access or try again later."
 
 
 def safe_job_dir(job_id: str) -> Path:
@@ -271,6 +300,7 @@ def parse_progress_line(line: str) -> dict[str, object] | None:
 class Job:
     id: str
     url: str
+    cache_key: str = ""
     status: str = "queued"
     progress: float = 0.0
     speed: str | None = None
@@ -284,10 +314,12 @@ class Job:
 
 
 class InspectRequest(BaseModel):
+    session: str = Field(default="", max_length=64)
     url: str = Field(min_length=1, max_length=2048)
 
 
 class DownloadRequestBody(BaseModel):
+    session: str = Field(default="", max_length=64)
     url: str = Field(min_length=1, max_length=2048)
     title: str = Field(default="", max_length=300)
     kind: Literal["video", "audio"] = "video"
@@ -307,6 +339,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["Authorization", "Content-Type"],
+    max_age=600,
 )
 
 jobs: dict[str, Job] = {}
@@ -318,8 +351,12 @@ _rate_buckets: dict[str, deque[float]] = {}
 
 @app.middleware("http")
 async def _security_headers(request: Request, call_next):
+    start = time.monotonic()
     response = await call_next(request)
+    response.headers["Server-Timing"] = getattr(request.state,"timing","api") + f", total;dur={(time.monotonic()-start)*1000:.1f}"
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    if request.url.path.endswith("/file"):
+        response.headers["Cache-Control"] = "private, no-store"
     if request.url.path == "/health" or (
         request.url.path.startswith("/api/") and not request.url.path.endswith("/file")
     ):
@@ -375,9 +412,11 @@ def _remember_inspect(url: str, data: dict[str, object], *, now: float | None = 
         oldest = min(_inspect_cache.items(), key=lambda item: item[1][0])[0]
         _inspect_cache.pop(oldest, None)
     raw = json.dumps(data)
+    if len(raw) > 2_000_000:
+        return
     _inspect_cache[url] = (ts, raw)
     canonical = data.get("webpage_url")
-    if isinstance(canonical, str) and canonical != url:
+    if isinstance(canonical, str) and canonical != url and _is_youtube_host(url) and _is_youtube_host(canonical) and len(_inspect_cache)<INFO_CACHE_MAX and not urllib.parse.urlsplit(url).query:
         try:
             safe_canonical = validate_safe_url(canonical, check_dns=False)
             _inspect_cache[safe_canonical] = (ts, raw)
@@ -431,115 +470,98 @@ _engine_meta: dict[str, object] = {
 }
 
 
-def _warm_engine_meta() -> None:
-    if shutil.which("yt-dlp"):
-        _engine_meta["ytDlpVersion"] = _find_binary_version("yt-dlp", "--version", timeout=20)
-    _engine_meta["ffmpegAvailable"] = bool(shutil.which("ffmpeg"))
-    _engine_meta["aria2cAvailable"] = bool(shutil.which("aria2c"))
+_slots = asyncio.Semaphore(2)
+_idle = []
+_timings = {}
 
-
-def _find_binary_version(binary: str, arg: str, *, timeout: int = 10) -> str | None:
-    path = shutil.which(binary)
-    if not path:
-        return None
-    import subprocess
-
-    try:
-        out = subprocess.run([path, arg], capture_output=True, text=True, timeout=timeout, check=False)
-        text = (out.stdout or out.stderr or "").splitlines()
-        return text[0].strip()[:64] if text else None
-    except Exception:
-        return None
+def _worker_command():
+    return [sys.executable, '-P', '-u', str(Path(__file__).with_name('inspect_worker.py'))]
 
 
 @app.on_event("startup")
-def _on_startup() -> None:
-    threading.Thread(target=_warm_engine_meta, daemon=True).start()
+async def _on_startup():
+    try:
+        _engine_meta["ytDlpVersion"] = importlib.metadata.version("yt-dlp")
+    except importlib.metadata.PackageNotFoundError:
+        return
+
+
+@app.on_event("shutdown")
+async def _shutdown():
+    while _idle:
+        proc = _idle.pop()
+        if proc.returncode is None:
+            proc.kill()
+        await proc.wait()
 
 
 @app.get("/health")
 def health(_: None = Depends(verify_auth)) -> dict[str, object]:
     cleanup_expired_jobs()
-    yt_dlp = shutil.which("yt-dlp")
-    return {
-        "status": "ok" if yt_dlp else "missing_yt_dlp",
-        **_engine_meta,
-    }
+    return {"status": "ok" if _engine_meta["ytDlpVersion"] else "missing_yt_dlp",
+            "commit": os.getenv("RENDER_GIT_COMMIT", "")[:12], **_engine_meta}
 
 
-async def _execute_inspect(safe_url: str) -> dict[str, object]:
-    yt_dlp = shutil.which("yt-dlp")
-    if not yt_dlp:
-        raise HTTPException(status_code=503, detail="yt-dlp is not installed on this server.")
-
-    is_playlist = _is_likely_playlist(safe_url)
-    playlist_flag = "--flat-playlist" if is_playlist else "--no-playlist"
-    base_cmd = [
-        yt_dlp,
-        "--dump-single-json",
-        "--no-warnings",
-        "--no-check-formats",
-        "--geo-bypass",
-        "--socket-timeout",
-        "12",
-        "--extractor-retries",
-        "2",
-        "--skip-download",
-        playlist_flag,
-    ]
-
-    # Fast YouTube single-video path matching Android Test 2 (falls back when HD+audio missing).
-    if not is_playlist and _is_youtube_host(safe_url):
-        fast_proc = await asyncio.create_subprocess_exec(
-            *base_cmd, "--extractor-args", "youtube:player_skip=initial_data,js", "--", safe_url,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            f_out, _ = await asyncio.wait_for(fast_proc.communicate(), timeout=20)
-            if fast_proc.returncode == 0:
-                candidate = json.loads(f_out.decode("utf-8"))
-                if _youtube_fast_usable(candidate):
-                    _remember_inspect(safe_url, candidate)
-                    return candidate
-        except (asyncio.TimeoutError, ValueError, UnicodeDecodeError):
-            if fast_proc.returncode is None:
-                fast_proc.kill()
-
-    proc = await asyncio.create_subprocess_exec(
-        *base_cmd, "--", safe_url,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
+async def _execute_inspect(safe_url: str, cache_key: str) -> dict[str, object]:
+    playlist = _is_likely_playlist(safe_url)
+    started = time.monotonic()
     try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=35)
+        await asyncio.wait_for(_slots.acquire(), timeout=3)
     except asyncio.TimeoutError:
-        proc.kill()
-        raise HTTPException(status_code=504, detail="Metadata inspection timed out.") from None
+        raise HTTPException(503, "Inspection busy. Retry shortly.") from None
+    proc = None
+    try:
+        queued = time.monotonic()
+        while _idle and _idle[-1].returncode is not None:
+            _idle.pop()
+        proc = _idle.pop() if _idle else await asyncio.create_subprocess_exec(
+            *_worker_command(), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL, limit=13_000_000)
+        proc.stdin.write(json.dumps([safe_url, playlist]).encode()+b"\n")
+        await proc.stdin.drain()
+        line = await asyncio.wait_for(proc.stdout.readline(), timeout=32 if playlist or _is_youtube_host(safe_url) else 20)
+        result = json.loads(line)
+        _idle.append(proc)
+        proc = None
+        if "error" in result:
+            raise HTTPException(400, _friendly_inspect_error(result["error"]))
+        data = result["data"]
+        if not playlist and len(cache_key)==64:
+            _remember_inspect(cache_key, data)
+        if len(_timings) >= 64:
+            _timings.clear()
+        _timings[cache_key] = f"queue;dur={(queued-started)*1000:.1f}, init;dur={result['init']}, source;dur={result['source']}"
+        return data
+    except asyncio.TimeoutError:
+        raise HTTPException(504, "Source timed out. Try again later.") from None
+    except (OSError, ValueError):
+        raise HTTPException(502, "Metadata worker unavailable. Retry shortly.") from None
+    finally:
+        _slots.release()
+        if proc is not None and proc.returncode is None:
+            proc.kill()
+            await proc.wait()
 
-    # Retry once with Chrome TLS impersonation for Cloudflare/bot-gated sites.
-    if proc.returncode != 0:
-        retry = await asyncio.create_subprocess_exec(
-            *base_cmd, "--impersonate", "chrome", "--", safe_url,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            r_out, r_err = await asyncio.wait_for(retry.communicate(), timeout=40)
-            if retry.returncode == 0:
-                proc = retry
-                stdout, stderr = r_out, r_err
-        except asyncio.TimeoutError:
-            retry.kill()
 
-    if proc.returncode != 0:
-        msg = _friendly_inspect_error(stderr.decode("utf-8", errors="ignore"))
-        raise HTTPException(status_code=400, detail=msg)
+def public_metadata(data):
+    fields = ("id","title","webpage_url","extractor","extractor_key","duration","thumbnail",
+              "uploader","channel","view_count","_type","is_live")
+    result = {k:data[k] for k in fields if k in data}
+    for key, allowed in (("formats", ("format_id","ext","height","fps","abr","filesize","filesize_approx",
+                                      "vcodec","acodec","format_note")),
+                         ("entries", ("id","url","title","webpage_url","duration"))):
+        result[key] = [{k:item[k] for k in allowed if k in item}
+                       for item in (data.get(key) or []) if isinstance(item,dict)]
+    for key in ("subtitles","automatic_captions"):
+        result[key] = {lang:[] for lang in data.get(key) or {}}
+    return {"json":result}
 
-    parsed = json.loads(stdout.decode("utf-8"))
-    if not is_playlist:
-        _remember_inspect(safe_url, parsed)
-    return parsed
+
+def _cache_key(session: str, url: str) -> str:
+    # Legacy clients without a session cannot safely reuse private metadata.
+    if not session:
+        return uuid.uuid4().hex
+    return hmac.new(TOKEN_SECRET, (session + "\0" + url).encode(), hashlib.sha256).hexdigest()
 
 
 @app.post("/api/inspect")
@@ -551,20 +573,24 @@ async def inspect_media(
     if not _check_rate_limit(_client_ip(request)):
         raise HTTPException(status_code=429, detail="Too many requests. Please wait a moment.")
     try:
-        safe_url = validate_safe_url(body.url)
+        safe_url = normalize_url(await asyncio.to_thread(validate_safe_url, body.url))
     except ValueError as err:
         raise HTTPException(status_code=400, detail=str(err)) from None
 
-    cached = _read_inspect_cache(safe_url)
+    cache_key = _cache_key(body.session, safe_url)
+    cached = _read_inspect_cache(cache_key)
     if cached:
-        return {"json": json.loads(cached)}
+        request.state.timing = "cache;desc=hit"
+        return public_metadata(json.loads(cached))
 
-    task = _pending_inspections.get(safe_url)
+    task = _pending_inspections.get(cache_key)
     if task is None:
-        task = asyncio.create_task(_execute_inspect(safe_url))
-        _pending_inspections[safe_url] = task
+        if len(_pending_inspections) >= 8:
+            raise HTTPException(503, "Inspection busy. Retry shortly.")
+        task = asyncio.create_task(_execute_inspect(safe_url, cache_key))
+        _pending_inspections[cache_key] = task
 
-        def _clear_pending(done: asyncio.Task[dict[str, object]], key: str = safe_url) -> None:
+        def _clear_pending(done: asyncio.Task[dict[str, object]], key: str = cache_key) -> None:
             if _pending_inspections.get(key) is done:
                 _pending_inspections.pop(key, None)
             if not done.cancelled():
@@ -572,7 +598,8 @@ async def inspect_media(
 
         task.add_done_callback(_clear_pending)
     data = await asyncio.shield(task)
-    return {"json": data}
+    request.state.timing = _timings.pop(cache_key, "shared")
+    return public_metadata(data)
 
 
 async def _exec_download_attempt(
@@ -593,7 +620,8 @@ async def _exec_download_attempt(
         "--progress",
         "--no-warnings",
         "--no-playlist",
-        "--geo-bypass",
+        "--ignore-config",
+        "--abort-on-unavailable-fragments",
         "--continue",
         "--socket-timeout",
         "20",
@@ -603,11 +631,11 @@ async def _exec_download_attempt(
         "10M",
         "--restrict-filenames",
         "--concurrent-fragments",
-        "16",
+        "4",
         "--retries",
-        "10",
+        "3",
         "--fragment-retries",
-        "10",
+        "3",
         "--progress-template",
         "download:MOMO|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s",
         "--print",
@@ -616,7 +644,7 @@ async def _exec_download_attempt(
         str(work_dir / "%(title).120s [%(id)s].%(ext)s"),
     ]
 
-    if shutil.which("aria2c"):
+    if shutil.which("aria2c") and not urllib.parse.urlsplit(job.url).path.lower().endswith((".mp4",".webm",".m4a",".mp3",".m3u8",".mpd")):
         args += ["--downloader", "aria2c", "--downloader-args", "aria2c:-x 8 -s 8 -k 1M"]
 
     if req.kind == "audio":
@@ -682,6 +710,7 @@ async def _exec_download_attempt(
             p for p in work_dir.iterdir()
             if p.is_file()
             and p.stat().st_size > 0
+            and p.suffix.lower() == "." + container
             and not p.name.startswith(".momo-info-")
             and not p.name.endswith((".part", ".ytdl", ".temp"))
         ]
@@ -703,7 +732,7 @@ async def _run_job(job: Job, req: DownloadRequestBody, container: str, format_id
             job.error = "yt-dlp is not installed on this server."
             return
 
-        cached_raw = _read_inspect_cache(job.url)
+        cached_raw = _read_inspect_cache(job.cache_key)
         info_path = _write_private_temp_info(work_dir, cached_raw) if cached_raw else None
         try:
             rc, final_file, last_err = await _exec_download_attempt(
@@ -719,7 +748,7 @@ async def _run_job(job: Job, req: DownloadRequestBody, container: str, format_id
 
         # Expired CDN URL or empty result from cached metadata: evict and retry once directly.
         if (rc != 0 or final_file is None) and info_path is not None:
-            _inspect_cache.pop(job.url, None)
+            _inspect_cache.pop(job.cache_key, None)
             job.status = "downloading"
             job.progress = 0.0
             job.speed = None
@@ -747,7 +776,7 @@ async def _run_job(job: Job, req: DownloadRequestBody, container: str, format_id
         job.status = "failed"
         job.speed = None
         job.eta = None
-        job.error = (last_err or "Download failed.")[:240]
+        job.error = _friendly_inspect_error(last_err) if last_err else "Download failed."
 
 
 @app.post("/api/downloads")
@@ -760,15 +789,17 @@ async def create_download(
         raise HTTPException(status_code=429, detail="Too many requests. Please wait a moment.")
     cleanup_expired_jobs()
     try:
-        safe_url = validate_safe_url(body.url)
+        safe_url = normalize_url(await asyncio.to_thread(validate_safe_url, body.url))
         container = sanitize_container(body.kind, body.container)
         format_id = sanitize_format_id(body.kind, body.formatId)
         subtitle_lang = sanitize_subtitle_lang(body.subtitleLang)
     except ValueError as err:
         raise HTTPException(status_code=400, detail=str(err)) from None
 
+    if sum(j.status in {"queued","downloading","merging"} for j in jobs.values()) >= MAX_CONCURRENT_JOBS * 3:
+        raise HTTPException(503, "Download queue full. Retry shortly.")
     job_id = str(uuid.uuid4())
-    job = Job(id=job_id, url=safe_url)
+    job = Job(id=job_id, url=safe_url, cache_key=_cache_key(body.session, safe_url))
     jobs[job_id] = job
     asyncio.create_task(_run_job(job, body, container, format_id, subtitle_lang))
     return {"id": job_id}
@@ -817,7 +848,11 @@ def download_job_file(
     resolved = job.file_path.resolve()
     if not resolved.is_relative_to(work_dir):
         raise HTTPException(status_code=403, detail="Invalid file path.")
-    return FileResponse(path=resolved, filename=resolved.name, media_type="application/octet-stream")
+    return FileResponse(path=resolved, filename=resolved.name, media_type={
+        ".mp4":"video/mp4", ".webm":"video/webm", ".mkv":"video/x-matroska",
+        ".mp3":"audio/mpeg", ".m4a":"audio/mp4", ".opus":"audio/ogg",
+        ".wav":"audio/wav", ".flac":"audio/flac"
+    }.get(resolved.suffix.lower(), "application/octet-stream"))
 
 
 @app.delete("/api/downloads/{job_id}")

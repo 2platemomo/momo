@@ -7,10 +7,10 @@ RUN useradd -m -u 1000 momo
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY main.py .
+COPY main.py inspect_worker.py ./
 
 ENV MOMO_WORK_DIR=/tmp/momo-jobs
 EXPOSE 8080
 USER momo
 
-CMD ["sh", "-c", "exec uvicorn main:app --host 0.0.0.0 --port ${PORT:-8080}"]
+CMD ["sh", "-c", "exec uvicorn main:app --no-access-log --host 0.0.0.0 --port ${PORT:-8080}"]

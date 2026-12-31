@@ -9,6 +9,7 @@ import {
   cancelDownload,
   clearFinished,
   clearHistory,
+  getRuntimeLabel,
   getEngineStatus,
   getHistory,
   getQueue,
@@ -71,19 +72,20 @@ export function App() {
   useEffect(() => {
     let disposed = false;
     void (async () => {
-      const [loadedSettings, loadedEngine, loadedQueue, loadedHistory] = await Promise.all([
+      const [loadedSettings, loadedQueue, loadedHistory] = await Promise.all([
         getSettings(),
-        getEngineStatus(),
+
         getQueue(),
         getHistory(),
       ]);
       if (disposed) return;
       setSettings(loadedSettings);
-      setEngine(loadedEngine);
+      void getEngineStatus().then(value => { if (!disposed) setEngine(value); }).catch(() => {});
       setQueue(loadedQueue);
       setHistory(loadedHistory);
 
       // Silently check GitHub Releases for a newer MOMO version on launch.
+      if (getRuntimeLabel() === 'web') return;
       const available = await lookupAppUpdate().catch(() => null);
       if (!disposed && available) {
         setUpdateInfo(available);

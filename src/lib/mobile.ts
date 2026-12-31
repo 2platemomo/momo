@@ -363,7 +363,7 @@ export async function testBackendHealth(settings: AppSettings): Promise<EngineSt
 
   const res = await fetch(`${validated.url}/health`, {
     method: 'GET',
-    headers: buildAuthHeaders(settings.backendApiKey),
+    headers: settings.backendApiKey ? buildAuthHeaders(settings.backendApiKey) : {},
   });
   if (!res.ok) {
     throw new Error(`Backend returned HTTP ${res.status}.`);
@@ -393,7 +393,12 @@ export async function testBackendHealth(settings: AppSettings): Promise<EngineSt
   };
 }
 
-export async function inspectViaBackend(rawUrl: string, settings: AppSettings): Promise<MediaInfo> {
+let inspectionSession: string | undefined;
+function sessionId() {
+  return inspectionSession ??= globalThis.crypto?.randomUUID?.() ?? '';
+}
+
+export async function inspectViaBackend(rawUrl: string, settings: AppSettings, signal?:AbortSignal): Promise<MediaInfo> {
   const urlCheck = validateSafeMediaUrl(rawUrl);
   if (!urlCheck.ok) throw new Error(urlCheck.error);
   const apiCheck = validateBackendApiUrl(settings.backendApiUrl ?? '');
@@ -402,7 +407,8 @@ export async function inspectViaBackend(rawUrl: string, settings: AppSettings): 
   const res = await fetch(`${apiCheck.url}/api/inspect`, {
     method: 'POST',
     headers: buildAuthHeaders(settings.backendApiKey),
-    body: JSON.stringify({ url: urlCheck.url }),
+    signal,
+    body: JSON.stringify({ url: urlCheck.url, session: sessionId() }),
   });
   if (!res.ok) {
     const errBody = (await res.json().catch(() => ({}))) as { detail?: string; error?: string };
@@ -410,7 +416,7 @@ export async function inspectViaBackend(rawUrl: string, settings: AppSettings): 
   }
   const payload = (await res.json()) as MediaInfo | { json: Record<string, unknown> };
   if ('json' in payload && payload.json) {
-    return parseYtDlpJsonToMediaInfo(urlCheck.url, payload.json);
+    return {...parseYtDlpJsonToMediaInfo(urlCheck.url, payload.json),url:urlCheck.url};
   }
   return payload as MediaInfo;
 }
@@ -425,6 +431,7 @@ export async function startBackendDownload(
   if (!apiCheck.ok) throw new Error(apiCheck.error);
 
   const sanitizedPayload = {
+    session: sessionId(),
     url: urlCheck.url,
     title: request.title,
     kind: request.kind,
@@ -467,7 +474,7 @@ export async function pollBackendDownload(
 
   const res = await fetch(`${apiCheck.url}/api/downloads/${encodeURIComponent(jobId)}`, {
     method: 'GET',
-    headers: buildAuthHeaders(settings.backendApiKey),
+    headers: settings.backendApiKey ? buildAuthHeaders(settings.backendApiKey) : {},
   });
   if (!res.ok) {
     throw new Error(`Status check failed (HTTP ${res.status}).`);
@@ -508,7 +515,7 @@ export async function fetchFeedViaBackend(feedUrl: string, settings: AppSettings
   if (!apiCheck.ok) throw new Error(apiCheck.error);
   const res = await fetch(`${apiCheck.url}/api/feed?url=${encodeURIComponent(feedUrl)}`, {
     method: 'GET',
-    headers: buildAuthHeaders(settings.backendApiKey),
+    headers: settings.backendApiKey ? buildAuthHeaders(settings.backendApiKey) : {},
   });
   if (!res.ok) {
     throw new Error(`Feed fetch failed (HTTP ${res.status}).`);
