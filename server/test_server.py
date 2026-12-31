@@ -146,6 +146,16 @@ class BackendSecurityTests(unittest.TestCase):
         self.assertEqual(data["json"]["formats"],[{"height":720}])
         self.assertNotIn("private",main._friendly_inspect_error("Error https://example.com/private"))
 
+    def test_preview_origin_regex_and_worker_pool(self):
+        import re
+
+        pattern = re.compile(r"^https://([a-z0-9-]+\.)?momo-video\.pages\.dev$")
+        self.assertIsNotNone(pattern.match("https://momo-video.pages.dev"))
+        self.assertIsNotNone(pattern.match("https://candidate-v121-browser.momo-video.pages.dev"))
+        self.assertIsNone(pattern.match("https://evil-momo-video.pages.dev"))
+        self.assertIsNone(pattern.match("https://momo-video.pages.dev.evil.com"))
+        self.assertEqual(main._MAX_INSPECT_WORKERS, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

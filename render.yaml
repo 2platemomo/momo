@@ -9,6 +9,8 @@ services:
     envVars:
       - key: MOMO_ALLOWED_ORIGINS
         value: https://momo-video.pages.dev
+      - key: MOMO_ALLOWED_ORIGIN_REGEX
+        value: ^https://([a-z0-9-]+\.)?momo-video\.pages\.dev$
       - key: MOMO_JOB_TTL_SECONDS
         value: "600"
       - key: MOMO_MAX_JOBS

@@ -333,9 +333,11 @@ class DownloadRequestBody(BaseModel):
 
 app = FastAPI(title="MOMO Backend API", version="1.3.1")
 allowed_origins = [o.strip() for o in os.environ.get("MOMO_ALLOWED_ORIGINS", "*").split(",") if o.strip()]
+allowed_origin_regex = os.environ.get("MOMO_ALLOWED_ORIGIN_REGEX", "").strip() or None
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
+    allow_origin_regex=allowed_origin_regex,
     allow_credentials=False,
     allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["Authorization", "Content-Type"],
@@ -470,12 +472,23 @@ _engine_meta: dict[str, object] = {
 }
 
 
-_slots = asyncio.Semaphore(2)
+_MAX_INSPECT_WORKERS = 3
+_slots = asyncio.Semaphore(_MAX_INSPECT_WORKERS)
 _idle = []
 _timings = {}
 
 def _worker_command():
     return [sys.executable, '-P', '-u', str(Path(__file__).with_name('inspect_worker.py'))]
+
+
+async def _spawn_worker():
+    return await asyncio.create_subprocess_exec(
+        *_worker_command(),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        limit=13_000_000,
+    )
 
 
 @app.on_event("startup")
@@ -484,6 +497,11 @@ async def _on_startup():
         _engine_meta["ytDlpVersion"] = importlib.metadata.version("yt-dlp")
     except importlib.metadata.PackageNotFoundError:
         return
+    # Pre-warm one isolated metadata worker so the first inspect skips Python/yt-dlp import latency.
+    try:
+        _idle.append(await _spawn_worker())
+    except OSError:
+        pass
 
 
 @app.on_event("shutdown")
@@ -514,15 +532,14 @@ async def _execute_inspect(safe_url: str, cache_key: str) -> dict[str, object]:
         queued = time.monotonic()
         while _idle and _idle[-1].returncode is not None:
             _idle.pop()
-        proc = _idle.pop() if _idle else await asyncio.create_subprocess_exec(
-            *_worker_command(), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL, limit=13_000_000)
+        proc = _idle.pop() if _idle else await _spawn_worker()
         proc.stdin.write(json.dumps([safe_url, playlist]).encode()+b"\n")
         await proc.stdin.drain()
-        line = await asyncio.wait_for(proc.stdout.readline(), timeout=32 if playlist or _is_youtube_host(safe_url) else 20)
+        line = await asyncio.wait_for(proc.stdout.readline(), timeout=50 if _is_youtube_host(safe_url) and not playlist else 32 if playlist else 20)
         result = json.loads(line)
-        _idle.append(proc)
-        proc = None
+        if len(_idle) < _MAX_INSPECT_WORKERS:
+            _idle.append(proc)
+            proc = None
         if "error" in result:
             raise HTTPException(400, _friendly_inspect_error(result["error"]))
         data = result["data"]
@@ -626,7 +643,7 @@ async def _exec_download_attempt(
         "--socket-timeout",
         "20",
         "--buffer-size",
-        "16M",
+        "1M",
         "--http-chunk-size",
         "10M",
         "--restrict-filenames",
@@ -644,8 +661,13 @@ async def _exec_download_attempt(
         str(work_dir / "%(title).120s [%(id)s].%(ext)s"),
     ]
 
+    if shutil.which("node"):
+        args += ["--js-runtimes", "node"]
+    elif shutil.which("deno"):
+        args += ["--js-runtimes", "deno"]
+
     if shutil.which("aria2c") and not urllib.parse.urlsplit(job.url).path.lower().endswith((".mp4",".webm",".m4a",".mp3",".m3u8",".mpd")):
-        args += ["--downloader", "aria2c", "--downloader-args", "aria2c:-x 8 -s 8 -k 1M"]
+        args += ["--downloader", "aria2c", "--downloader-args", "aria2c:-x 4 -s 4 -k 1M"]
 
     if req.kind == "audio":
         fmt = format_id[3:] if format_id.startswith("id:") else "bestaudio/best"

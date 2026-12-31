@@ -2,9 +2,12 @@
 import contextlib
 import ipaddress
 import json
+import shutil
+import subprocess
 import socket
 import sys
 import time
+import urllib.parse
 
 import yt_dlp
 
@@ -19,12 +22,34 @@ def public_addresses(*args, **kwargs):
 
 socket.getaddrinfo = public_addresses
 
+def detect_js_runtimes():
+    node = shutil.which("node")
+    if node:
+        try:
+            version = subprocess.run(
+                [node, "--version"], capture_output=True, text=True, timeout=2, check=False
+            ).stdout.strip()
+            if version.startswith("v") and int(version[1:].split(".", 1)[0]) >= 22:
+                return {"node": {}}
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+    if shutil.which("deno"):
+        return {"deno": {}}
+    return {}
+
+JS_RUNTIMES = detect_js_runtimes()
+
 def inspect(url, playlist):
     start = time.monotonic()
     options = dict(quiet=True, no_warnings=True, skip_download=True, cachedir=False,
-                   check_formats=False, noplaylist=not playlist, socket_timeout=8,
-                   extractor_retries=0, retries=0, getcomments=False, proxy='',
+                   check_formats=False, noplaylist=not playlist, socket_timeout=10,
+                   extractor_retries=1, retries=1, getcomments=False, proxy='',
                    geo_bypass=False, allowed_extractors=['default'])
+    if JS_RUNTIMES:
+        options["js_runtimes"] = JS_RUNTIMES
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    if not playlist and (host in {"youtube.com", "youtu.be"} or host.endswith(".youtube.com")):
+        options["extractor_args"] = {"youtube": {"player_skip": ["initial_data"]}}
     if playlist:
         options.update(extract_flat='in_playlist', playlistend=100)
     with yt_dlp.YoutubeDL(options) as ydl:
