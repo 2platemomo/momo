@@ -28,6 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zlib
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -54,6 +55,8 @@ MAX_FEED_BYTES = 2 * 1024 * 1024
 ALLOW_PRIVATE_HOSTS = os.environ.get("MOMO_ALLOW_PRIVATE_HOSTS", "false").lower() == "true"
 INFO_CACHE_TTL_SECONDS = 300
 INFO_CACHE_MAX = 50
+INFO_CACHE_MAX_ENTRY_BYTES = 12_000_000
+INFO_CACHE_MAX_BYTES = 32_000_000
 RATE_LIMIT_PER_MIN = max(0, int(os.environ.get("MOMO_RATE_LIMIT_PER_MIN", "30")))
 RATE_MAX_CLIENTS = 1024
 TRUST_PROXY_HEADERS = os.environ.get("MOMO_TRUST_PROXY_HEADERS", "false").lower() == "true"
@@ -331,7 +334,7 @@ class DownloadRequestBody(BaseModel):
     subtitleLang: str = Field(default="en", max_length=32)
 
 
-app = FastAPI(title="MOMO Backend API", version="1.3.1")
+app = FastAPI(title="MOMO Backend API", version="1.4.0")
 allowed_origins = [o.strip() for o in os.environ.get("MOMO_ALLOWED_ORIGINS", "*").split(",") if o.strip()]
 allowed_origin_regex = os.environ.get("MOMO_ALLOWED_ORIGIN_REGEX", "").strip() or None
 app.add_middleware(
@@ -346,7 +349,7 @@ app.add_middleware(
 
 jobs: dict[str, Job] = {}
 semaphore = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
-_inspect_cache: dict[str, tuple[float, str]] = {}
+_inspect_cache: dict[str, tuple[float, bytes]] = {}
 _pending_inspections: dict[str, asyncio.Task[dict[str, object]]] = {}
 _rate_buckets: dict[str, deque[float]] = {}
 
@@ -410,15 +413,25 @@ def _remember_inspect(url: str, data: dict[str, object], *, now: float | None = 
     expired = [k for k, (at, _) in _inspect_cache.items() if ts - at > INFO_CACHE_TTL_SECONDS]
     for k in expired:
         _inspect_cache.pop(k, None)
-    while len(_inspect_cache) >= INFO_CACHE_MAX:
+    serialized = json.dumps(data, separators=(",", ":"))
+    if len(serialized) > INFO_CACHE_MAX_ENTRY_BYTES:
+        return
+    # Caption URLs can make a single video exceed 10 MB. Keep the full data
+    # for downloads while bounding memory used by cached entries.
+    raw = zlib.compress(serialized.encode("utf-8"), level=1)
+    _inspect_cache.pop(url, None)
+    while _inspect_cache and (
+        len(_inspect_cache) >= INFO_CACHE_MAX
+        or sum(len(value) for _, value in _inspect_cache.values()) + len(raw) > INFO_CACHE_MAX_BYTES
+    ):
         oldest = min(_inspect_cache.items(), key=lambda item: item[1][0])[0]
         _inspect_cache.pop(oldest, None)
-    raw = json.dumps(data)
-    if len(raw) > 2_000_000:
-        return
     _inspect_cache[url] = (ts, raw)
     canonical = data.get("webpage_url")
-    if isinstance(canonical, str) and canonical != url and _is_youtube_host(url) and _is_youtube_host(canonical) and len(_inspect_cache)<INFO_CACHE_MAX and not urllib.parse.urlsplit(url).query:
+    if (isinstance(canonical, str) and canonical != url and _is_youtube_host(url)
+        and _is_youtube_host(canonical) and not urllib.parse.urlsplit(url).query
+        and len(_inspect_cache) < INFO_CACHE_MAX
+        and sum(len(value) for _, value in _inspect_cache.values()) + len(raw) <= INFO_CACHE_MAX_BYTES):
         try:
             safe_canonical = validate_safe_url(canonical, check_dns=False)
             _inspect_cache[safe_canonical] = (ts, raw)
@@ -435,7 +448,7 @@ def _read_inspect_cache(url: str, *, now: float | None = None) -> str | None:
     if ts - at > INFO_CACHE_TTL_SECONDS:
         _inspect_cache.pop(url, None)
         return None
-    return raw
+    return zlib.decompress(raw).decode("utf-8")
 
 
 def _write_private_temp_info(work_dir: Path, raw_json: str) -> Path | None:
@@ -542,7 +555,7 @@ async def _execute_inspect(safe_url: str, cache_key: str) -> dict[str, object]:
             proc = None
         if "error" in result:
             raise HTTPException(400, _friendly_inspect_error(result["error"]))
-        data = result["data"]
+        data = normalize_single_format(result["data"])
         if not playlist and len(cache_key)==64:
             _remember_inspect(cache_key, data)
         if len(_timings) >= 64:
@@ -558,6 +571,18 @@ async def _execute_inspect(safe_url: str, cache_key: str) -> dict[str, object]:
         if proc is not None and proc.returncode is None:
             proc.kill()
             await proc.wait()
+
+
+def normalize_single_format(data: dict[str, object]) -> dict[str, object]:
+    # Some direct-file extractors return a single URL without a formats list.
+    if (not data.get("formats") and data.get("_type", "video") == "video"
+            and isinstance(data.get("url"), str) and isinstance(data.get("ext"), str)):
+        fields = ("url", "ext", "protocol", "format_id", "http_headers", "vcodec", "acodec",
+                  "height", "width", "fps", "abr", "filesize", "filesize_approx")
+        fmt = {key: data[key] for key in fields if key in data}
+        fmt.setdefault("format_id", str(data["ext"]))
+        return {**data, "formats": [fmt]}
+    return data
 
 
 def public_metadata(data):
@@ -907,7 +932,7 @@ def fetch_feed(url: str = Query(..., min_length=1, max_length=2048), _: None = D
         raise HTTPException(status_code=400, detail=str(err)) from None
 
     opener = urllib.request.build_opener(_SafeRedirectHandler())
-    req = urllib.request.Request(safe_url, headers={"User-Agent": "MOMO/1.3.1 (+https://github.com/2platemomo/momo)"})
+    req = urllib.request.Request(safe_url, headers={"User-Agent": "MOMO/1.4.0 (+https://github.com/2platemomo/momo)"})
     try:
         with opener.open(req, timeout=15) as resp:
             data = resp.read(MAX_FEED_BYTES + 1)

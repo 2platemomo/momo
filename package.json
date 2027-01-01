@@ -11,9 +11,14 @@
   },
   "homepage": "https://github.com/2platemomo/momo",
   "type": "module",
+  "overrides": {
+    "@capacitor/cli": {
+      "tar": "^8.2.4"
+    }
+  },
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "build": "tsc --noEmit && vite build && node scripts/write-build-info.mjs",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview",
     "test": "vitest run",

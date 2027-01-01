@@ -263,10 +263,8 @@ function readCurrentSettingsSync(): AppSettings {
   return { ...DEFAULT_SETTINGS, ...readLocal<Partial<AppSettings>>(STORAGE_KEYS.settings, {}) };
 }
 
-const DEFAULT_BACKEND_API_URL =
-  typeof import.meta !== 'undefined' && import.meta.env?.VITE_DEFAULT_BACKEND_URL
-    ? String(import.meta.env.VITE_DEFAULT_BACKEND_URL).trim()
-    : '';
+const DEFAULT_BACKEND_API_URL = String(import.meta.env?.VITE_DEFAULT_BACKEND_URL ||
+  (import.meta.env?.PROD ? 'https://momo-api-kzcu.onrender.com' : '')).trim();
 
 function getEffectiveBackendSettings(settings: AppSettings): AppSettings {
   const userUrl = (settings.backendApiUrl ?? '').trim();

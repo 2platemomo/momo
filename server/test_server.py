@@ -6,6 +6,39 @@ import main
 
 
 class BackendSecurityTests(unittest.TestCase):
+    def test_single_file_extractor_exposes_and_caches_a_format(self):
+        data = {"id": "clip", "title": "Clip", "url": "https://example.org/clip.mp4", "ext": "mp4"}
+        normalized = main.normalize_single_format(data)
+        self.assertEqual(normalized["formats"][0]["url"], data["url"])
+        self.assertEqual(main.public_metadata(normalized)["json"]["formats"][0]["ext"], "mp4")
+        main._inspect_cache.clear()
+        try:
+            main._remember_inspect("direct", normalized, now=1)
+            self.assertIsNotNone(main._read_inspect_cache("direct", now=2))
+        finally:
+            main._inspect_cache.clear()
+
+    def test_large_metadata_cache_stays_within_byte_budget(self):
+        main._inspect_cache.clear()
+        sample = {"formats": [{"format_id": "18"}], "automatic_captions": {"en": "x" * 10_500_000}}
+        try:
+            main._remember_inspect("large", sample, now=1)
+            self.assertEqual(main.json.loads(main._read_inspect_cache("large", now=2)), sample)
+            self.assertLessEqual(sum(len(raw) for _, raw in main._inspect_cache.values()), main.INFO_CACHE_MAX_BYTES)
+        finally:
+            main._inspect_cache.clear()
+
+    def test_cache_evicts_old_entries_at_count_limit(self):
+        main._inspect_cache.clear()
+        sample = {"formats": [{"format_id": "18"}]}
+        try:
+            for index in range(main.INFO_CACHE_MAX + 1):
+                main._remember_inspect(str(index), sample, now=float(index))
+            self.assertIsNone(main._read_inspect_cache("0", now=60))
+            self.assertIsNotNone(main._read_inspect_cache(str(main.INFO_CACHE_MAX), now=60))
+        finally:
+            main._inspect_cache.clear()
+
     def test_blocks_unsafe_schemes_and_credentials(self):
         for bad in [
             "",
