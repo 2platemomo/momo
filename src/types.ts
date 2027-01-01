@@ -2,8 +2,10 @@ export type MediaKind = 'video' | 'audio';
 
 export type DownloadStatus =
   | 'queued'
+  | 'fetching'
   | 'downloading'
   | 'merging'
+  | 'validating'
   | 'handedOff'
   | 'completed'
   | 'failed'
@@ -18,6 +20,7 @@ export interface FormatOption {
   fps?: number | null;
   abr?: number | null;
   filesize?: number | null;
+  filesizeApprox?: number | null;
   vcodec?: string | null;
   acodec?: string | null;
   note?: string | null;
@@ -83,10 +86,14 @@ export interface DownloadTask {
   eta?: string | null;
   downloadedBytes?: number | null;
   totalBytes?: number | null;
+  timings?: { firstByteMs: number | null; processingMs: number | null; totalMs: number;
+    sourceTransferMs?: number | null; sourceBytes?: number; measuredBytes?: number };
   error?: string | null;
   createdAt: string;
   completedAt?: string | null;
   request: DownloadRequest;
+  sampleRate?: number;
+  bitDepth?: number;
 }
 
 export interface SubscriptionItem {
@@ -141,7 +148,7 @@ export interface EngineStatus {
   platform: string;
 }
 
-export type AppView = 'download' | 'library' | 'settings';
+export type AppView = 'download' | 'library' | 'activity' | 'settings';
 
 export interface AppUpdateInfo {
   version: string;

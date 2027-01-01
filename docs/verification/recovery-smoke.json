@@ -1,0 +1,23 @@
+{
+  "result": "passed",
+  "source_bytes": 22624234,
+  "events": {
+    "expired": true,
+    "interrupted": 1,
+    "old_requests": 1,
+    "fresh_requests": 4,
+    "resume_requests": 4
+  },
+  "cases": [
+    {
+      "case": "interrupted",
+      "bytes": 22624234,
+      "elapsed_ms": 2603
+    },
+    {
+      "case": "expired",
+      "bytes": 22624234,
+      "elapsed_ms": 4637
+    }
+  ]
+}

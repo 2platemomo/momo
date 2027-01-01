@@ -1,26 +1,21 @@
 import { useRef, useState } from 'react';
-import { Download, FolderOpen, Github, RefreshCw, ShieldCheck } from 'lucide-react';
+import { FolderOpen, Github, RefreshCw, ShieldCheck } from 'lucide-react';
 import {
   APP_VERSION,
-  GITHUB_RELEASES_URL,
   GITHUB_REPO_URL,
   getRuntimeLabel,
-  installAppUpdate,
   isTauriRuntime,
-  lookupAppUpdate,
   openExternalUrl,
   pickDirectory,
   upgradeYtDlp,
 } from '../lib/api';
-import { isAndroidNative, testBackendHealth } from '../lib/mobile';
+import { testBackendHealth } from '../lib/mobile';
 import { validateBackendApiUrl } from '../lib/security';
-import type { AppSettings, AppUpdateInfo, EngineStatus } from '../types';
+import type { AppSettings, EngineStatus } from '../types';
 
 interface SettingsViewProps {
   settings: AppSettings;
   engine: EngineStatus | null;
-  updateInfo: AppUpdateInfo | null;
-  onUpdateFound: (info: AppUpdateInfo | null) => void;
   onSave: (next: AppSettings) => Promise<void>;
   onRefreshEngine: () => Promise<void>;
 }
@@ -28,17 +23,12 @@ interface SettingsViewProps {
 export function SettingsView({
   settings,
   engine,
-  updateInfo,
-  onUpdateFound,
   onSave,
   onRefreshEngine,
 }: SettingsViewProps) {
   const [upgrading, setUpgrading] = useState(false);
-  const [checkingApp, setCheckingApp] = useState(false);
-  const [installingApp, setInstallingApp] = useState(false);
   const [testingApi, setTestingApi] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const [appUpdateMessage, setAppUpdateMessage] = useState<string | null>(null);
   const [apiMessage, setApiMessage] = useState<string | null>(null);
   const apiTestReqId = useRef(0);
   const inDesktop = isTauriRuntime();
@@ -50,7 +40,8 @@ export function SettingsView({
       setApiMessage(null);
       setTestingApi(false);
     }
-    void onSave({ ...settings, [key]: value });
+    void onSave({ ...settings, [key]: value,
+      ...(key === 'backendApiUrl' && value !== settings.backendApiUrl ? { backendApiKey: '' } : {}) });
   }
 
   async function handleChooseDir() {
@@ -69,37 +60,6 @@ export function SettingsView({
       setStatusMessage(err instanceof Error ? err.message : 'Update failed.');
     } finally {
       setUpgrading(false);
-    }
-  }
-
-  async function handleCheckAppUpdate() {
-    setCheckingApp(true);
-    setAppUpdateMessage(null);
-    try {
-      const found = await lookupAppUpdate();
-      onUpdateFound(found);
-      setAppUpdateMessage(
-        found
-          ? `New version v${found.version} ready (SHA-256 verified).`
-          : `You are on the latest version (v${APP_VERSION}).`
-      );
-    } catch {
-      setAppUpdateMessage('Could not check GitHub Releases right now.');
-    } finally {
-      setCheckingApp(false);
-    }
-  }
-
-  async function handleInstallAppUpdate() {
-    if (!updateInfo) return;
-    setInstallingApp(true);
-    setAppUpdateMessage(null);
-    try {
-      await installAppUpdate(updateInfo);
-    } catch (err) {
-      setAppUpdateMessage(err instanceof Error ? err.message : 'Install failed.');
-    } finally {
-      setInstallingApp(false);
     }
   }
 
@@ -158,6 +118,9 @@ export function SettingsView({
             Downloads
           </h2>
 
+          {runtime === 'web' ? <p className="text-sm" style={{ color: 'var(--ink-secondary)' }}>
+            Finished files are saved through your browser. Choose the destination in your browser download settings.
+          </p> : <>
           <div className="space-y-1.5">
             <label htmlFor="setting-dir" className="text-sm font-medium">
               Output folder
@@ -184,6 +147,7 @@ export function SettingsView({
               </span>
             )}
           </div>
+          </>}
 
           <div className="grid grid-cols-2 gap-3">
             <label className="space-y-1.5">
@@ -208,12 +172,12 @@ export function SettingsView({
                 onChange={(e) => update('defaultVideoContainer', e.target.value)}
               >
                 <option value="mp4">MP4</option>
-                <option value="mkv">MKV</option>
-                <option value="webm">WebM</option>
               </select>
             </label>
           </div>
 
+          <details className="settings-advanced">
+            <summary>Advanced transfer settings</summary>
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-sm">
               <label htmlFor="setting-frags" className="font-medium">
@@ -235,7 +199,9 @@ export function SettingsView({
             />
           </div>
 
-          <div className="space-y-1.5">
+          {runtime === 'web' ? <p className="text-xs" style={{ color: 'var(--ink-secondary)' }}>
+            Simultaneous server downloads are controlled by the API host.
+          </p> : <div className="space-y-1.5">
             <div className="flex items-center justify-between text-sm">
               <label htmlFor="setting-jobs" className="font-medium">
                 Simultaneous downloads
@@ -254,7 +220,8 @@ export function SettingsView({
               className="w-full"
               style={{ accentColor: 'var(--accent)' }}
             />
-          </div>
+          </div>}
+          </details>
         </div>
 
         {/* Appearance, Updates, API & Engine */}
@@ -283,52 +250,18 @@ export function SettingsView({
             </div>
           </div>
 
-          <div className="surface-panel p-5 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="mono-label" style={{ color: 'var(--ink-secondary)' }}>
-                App updates (v{APP_VERSION})
-              </h2>
-              <button
-                type="button"
-                className="btn-secondary"
-                onClick={() => void handleCheckAppUpdate()}
-                disabled={checkingApp}
-              >
-                <RefreshCw size={13} className={checkingApp ? 'animate-spin' : ''} aria-hidden="true" />
-                <span>{checkingApp ? 'Checking…' : 'Check update'}</span>
-              </button>
-            </div>
-
-            {updateInfo && (
-              <button
-                type="button"
-                className="btn-primary w-full"
-                disabled={installingApp}
-                onClick={() => void handleInstallAppUpdate()}
-              >
-                <Download size={15} aria-hidden="true" />
-                <span>
-                  {installingApp
-                    ? 'Downloading & verifying SHA-256…'
-                    : isAndroidNative() && updateInfo.apkUrl
-                    ? `Install v${updateInfo.version}`
-                    : `Open v${updateInfo.version}`}
-                </span>
-              </button>
-            )}
-
-            {appUpdateMessage && (
-              <p role="status" className="text-xs font-mono" style={{ color: 'var(--ink-secondary)' }}>
-                {appUpdateMessage}
-              </p>
-            )}
+          <div className="surface-panel p-5">
+            <h2 className="mono-label">Website version</h2>
+            <p className="text-sm">MOMO v{APP_VERSION}</p>
           </div>
 
           {!inDesktop && (
-            <div className="surface-panel p-5 space-y-3.5">
+            <details className="surface-panel p-5 settings-advanced" open={runtime !== 'web' ? true : undefined}>
+              <summary>Advanced connection settings</summary>
+            <div className="space-y-3.5">
               <div className="flex items-center justify-between gap-2">
                 <h2 className="mono-label" style={{ color: 'var(--ink-secondary)' }}>
-                  Backend API {runtime === 'ios' ? '(Required on iOS)' : '(Optional)'}
+                  Backend API {runtime === 'ios' ? '(Required on iOS)' : runtime === 'web' ? '(Override)' : '(Optional)'}
                 </h2>
                 <button
                   type="button"
@@ -360,15 +293,19 @@ export function SettingsView({
                 placeholder="API Bearer Key (optional)"
                 aria-label="API Bearer Key"
               />
+              {runtime === 'web' && <p className="text-xs">The API key stays in memory for this page session.</p>}
               {apiMessage && (
                 <p role="status" className="text-xs font-mono" style={{ color: 'var(--ink-secondary)' }}>
                   {apiMessage}
                 </p>
               )}
             </div>
+            </details>
           )}
 
-          <div className="surface-panel p-5 space-y-3">
+          <details className="surface-panel p-5 settings-advanced" open={runtime !== 'web' ? true : undefined}>
+            <summary>Engine status</summary>
+          <div className="space-y-3">
             <div className="flex items-center justify-between gap-2">
               <h2 className="mono-label" style={{ color: 'var(--ink-secondary)' }}>
                 Engine
@@ -414,17 +351,11 @@ export function SettingsView({
               </p>
             )}
           </div>
+          </details>
         </div>
       </div>
 
       <div className="flex flex-wrap items-center gap-2 pt-1">
-        <button
-          type="button"
-          className="btn-secondary"
-          onClick={() => void openExternalUrl(GITHUB_RELEASES_URL)}
-        >
-          <span>Releases</span>
-        </button>
         <button
           type="button"
           className="btn-secondary"

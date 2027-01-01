@@ -1,0 +1,83 @@
+{
+  "scope": "Generated loopback MP4, alternating order, no internet throughput claim",
+  "baseline_commit": "a1a25e8b1be0f786af2ce723f18f49e3be867636",
+  "runs": {
+    "baseline": [
+      {
+        "cold_ms": 951.03,
+        "cached_ms": 12.85,
+        "queue_ms": 16.75,
+        "first_byte_ms": null
+      },
+      {
+        "cold_ms": 315.87,
+        "cached_ms": 2.03,
+        "queue_ms": 16.49,
+        "first_byte_ms": null
+      },
+      {
+        "cold_ms": 340.99,
+        "cached_ms": 19.36,
+        "queue_ms": 29.04,
+        "first_byte_ms": null
+      },
+      {
+        "cold_ms": 391.4,
+        "cached_ms": 3.43,
+        "queue_ms": 19.86,
+        "first_byte_ms": null
+      },
+      {
+        "cold_ms": 348.57,
+        "cached_ms": 2.17,
+        "queue_ms": 38.58,
+        "first_byte_ms": null
+      }
+    ],
+    "candidate": [
+      {
+        "cold_ms": 1138.87,
+        "cached_ms": 2.39,
+        "queue_ms": 4.46,
+        "first_byte_ms": 1261
+      },
+      {
+        "cold_ms": 466.43,
+        "cached_ms": 2.42,
+        "queue_ms": 5.14,
+        "first_byte_ms": 1151
+      },
+      {
+        "cold_ms": 326.25,
+        "cached_ms": 2.17,
+        "queue_ms": 13.4,
+        "first_byte_ms": 1087
+      },
+      {
+        "cold_ms": 329.9,
+        "cached_ms": 2.3,
+        "queue_ms": 12.58,
+        "first_byte_ms": 1167
+      },
+      {
+        "cold_ms": 330.75,
+        "cached_ms": 2.85,
+        "queue_ms": 4.86,
+        "first_byte_ms": 1081
+      }
+    ]
+  },
+  "median_ms": {
+    "baseline": {
+      "cold_ms": 348.57,
+      "cached_ms": 3.43,
+      "queue_ms": 19.86
+    },
+    "candidate": {
+      "cold_ms": 330.75,
+      "cached_ms": 2.39,
+      "queue_ms": 5.14,
+      "first_byte_ms": 1151
+    }
+  }
+}

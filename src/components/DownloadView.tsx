@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   ClipboardPaste,
+  AudioLines,
   Copy,
   Download,
   Film,
@@ -14,9 +15,8 @@ import {
 } from 'lucide-react';
 import {
   canOpenFiles,
-  GITHUB_RELEASES_URL,
+  getRuntimeLabel,
   isTauriRuntime,
-  openExternalUrl,
   openPath,
   readClipboardText,
   revealInFolder,
@@ -29,6 +29,7 @@ import {
   statusLabel,
 } from '../lib/format';
 import { isAndroidNative } from '../lib/mobile';
+import { outputSize } from '../lib/mediaSize';
 import type {
   AppSettings,
   DownloadRequest,
@@ -52,8 +53,8 @@ interface DownloadViewProps {
   onOpenSettings: () => void;
 }
 
-const VIDEO_CONTAINERS = ['mp4', 'mkv', 'webm'] as const;
-const AUDIO_CONTAINERS = ['mp3', 'm4a', 'flac', 'opus', 'wav'] as const;
+const VIDEO_CONTAINERS = ['mp4'] as const;
+const AUDIO_CONTAINERS = ['mp3'] as const;
 
 export function DownloadView({
   settings,
@@ -72,14 +73,19 @@ export function DownloadView({
   const [urlError, setUrlError] = useState<string | null>(null);
   const [inspecting, setInspecting] = useState(false);
   const [inspected, setInspected] = useState<MediaInfo | null>(null);
+  const [failedThumbnail, setFailedThumbnail] = useState<string | null>(null);
   const [kind, setKind] = useState<MediaKind>('video');
   const [selectedFormatId, setSelectedFormatId] = useState('best');
-  const [container, setContainer] = useState(settings.defaultVideoContainer || 'mp4');
+  const [container, setContainer] = useState('mp4');
   const [embedThumbnail, setEmbedThumbnail] = useState(settings.embedThumbnail);
   const [embedMetadata, setEmbedMetadata] = useState(settings.embedMetadata);
   const [embedSubtitles, setEmbedSubtitles] = useState(settings.embedSubtitles);
   const [starting, setStarting] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [submitted, setSubmitted] = useState<Set<string>>(new Set());
+  const submittedRef = useRef(new Set<string>());
+  const startingRef = useRef(false);
+  const web = getRuntimeLabel() === 'web';
   const statusRegionRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -89,19 +95,22 @@ export function DownloadView({
   }, [settings.embedThumbnail, settings.embedMetadata, settings.embedSubtitles]);
 
   useEffect(() => {
-    setContainer(inspected?.direct?.kind === kind ? inspected.direct.ext :
+    setContainer(web ? (kind === 'audio' ? 'mp3' : 'mp4') : inspected?.direct?.kind === kind ? inspected.direct.ext :
       kind === 'video' ? settings.defaultVideoContainer : settings.defaultAudioFormat);
     if (inspected) {
       const list = kind === 'video' ? inspected.videoFormats : inspected.audioFormats;
-      setSelectedFormatId(list[0]?.formatId ?? (kind === 'video' ? 'best' : 'bestaudio'));
+      setSelectedFormatId(web && kind === 'audio' ? 'bestaudio' : list[0]?.formatId ?? (kind === 'video' ? 'best' : 'bestaudio'));
     }
-  }, [kind, inspected, settings.defaultVideoContainer, settings.defaultAudioFormat]);
+  }, [kind, inspected, settings.defaultVideoContainer, settings.defaultAudioFormat, web]);
 
   const inDesktop = isTauriRuntime();
   const canOpenLocal = canOpenFiles();
   const hasFinished = queue.some((t) => !isActiveStatus(t.status));
 
   const inspection = useRef<AbortController | null>(null);
+  const inspectionTarget = useRef('');
+  const attemptedTarget = useRef('');
+  const inspectedTarget = useRef('');
   const revision = useRef(0);
   const [slow, setSlow] = useState(false);
   const [playerPending, setPlayerPending] = useState(false);
@@ -116,7 +125,13 @@ export function DownloadView({
 
 
   function changeLink(value: string) {
+    if (value === url) return;
     inspection.current?.abort();
+    inspectionTarget.current = '';
+    attemptedTarget.current = '';
+    inspectedTarget.current = '';
+    submittedRef.current = new Set();
+    setSubmitted(new Set());
     revision.current++;
     setUrl(value);
     setUrlError(null);
@@ -124,6 +139,17 @@ export function DownloadView({
     setInspecting(false);
     setPlayerPending(false);
   }
+
+  useEffect(() => {
+    const target = url.trim();
+    if (!isValidHttpUrl(target)) return;
+    const timer = window.setTimeout(() => {
+      if (attemptedTarget.current !== target) void handleInspect(undefined, target);
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [url]);
+
+  useEffect(() => () => { inspection.current?.abort(); revision.current++; }, []);
 
   async function handleInspect(e?: React.FormEvent, explicitUrl?: string, browser = false) {
     e?.preventDefault();
@@ -134,6 +160,9 @@ export function DownloadView({
       urlInputRef.current?.focus();
       return;
     }
+    if (!browser && (inspectionTarget.current === target || inspectedTarget.current === target)) return;
+    attemptedTarget.current = target;
+    inspectionTarget.current = target;
     setUrlError(null);
     const current = ++revision.current;
     setInspected(null);
@@ -144,12 +173,14 @@ export function DownloadView({
       inspection.current = new AbortController();
       const info = await onInspect(target, browser, inspection.current.signal);
       if (current !== revision.current) return;
+      inspectedTarget.current = target;
       if (info.direct) {
         setKind(info.direct.kind);
         setEmbedMetadata(false);
         setEmbedSubtitles(false);
         setEmbedThumbnail(false);
       } else {
+        if (!info.videoFormats.length && info.audioFormats.length) setKind('audio');
         setEmbedMetadata(settings.embedMetadata);
         setEmbedSubtitles(settings.embedSubtitles);
         setEmbedThumbnail(settings.embedThumbnail);
@@ -169,6 +200,7 @@ export function DownloadView({
       setUrlError(err instanceof Error ? err.message : 'Could not inspect this URL.');
     } finally {
       if (current === revision.current) {
+        inspectionTarget.current = '';
         setInspecting(false);
         setPlayerPending(false);
       }
@@ -203,32 +235,38 @@ export function DownloadView({
     }
   }
 
+  function downloadRequest(overrideUrl?: string, overrideTitle?: string, overrideDuration?: number | null): DownloadRequest {
+    return {
+      url: overrideUrl ?? inspected!.url,
+      title: overrideTitle ?? inspected!.title,
+      uploader: inspected!.uploader,
+      platform: inspected!.platform,
+      thumbnail: inspected!.thumbnail,
+      duration: overrideDuration ?? inspected!.duration,
+      kind, formatId: selectedFormatId, container,
+      outputDir: settings.downloadDir,
+      embedThumbnail, embedMetadata, embedSubtitles,
+      subtitleLang: settings.subtitleLang || 'en',
+    };
+  }
+
   async function handleQueueDownload(overrideUrl?: string, overrideTitle?: string, overrideDuration?: number | null) {
-    if (!inspected || starting) return;
+    if (!inspected || startingRef.current) return;
+    const req = downloadRequest(overrideUrl, overrideTitle, overrideDuration);
+    const key = JSON.stringify(req);
+    if (submittedRef.current.has(key)) return;
+    startingRef.current = true;
     setStarting(true);
     setUrlError(null);
     try {
-      const req: DownloadRequest = {
-        url: overrideUrl ?? inspected.url,
-        title: overrideTitle ?? inspected.title,
-        uploader: inspected.uploader,
-        platform: inspected.platform,
-        thumbnail: inspected.thumbnail,
-        duration: overrideDuration ?? inspected.duration,
-        kind,
-        formatId: selectedFormatId,
-        container,
-        outputDir: settings.downloadDir,
-        embedThumbnail,
-        embedMetadata,
-        embedSubtitles,
-        subtitleLang: settings.subtitleLang || 'en',
-      };
       await onStartDownload(req);
+      submittedRef.current.add(key);
+      setSubmitted(new Set(submittedRef.current));
       statusRegionRef.current?.focus?.();
     } catch (err) {
       setUrlError(err instanceof Error ? err.message : 'Could not start download.');
     } finally {
+      startingRef.current = false;
       setStarting(false);
     }
   }
@@ -244,12 +282,15 @@ export function DownloadView({
       ? inspected.videoFormats
       : inspected.audioFormats
     : [];
+  const selectedSize = inspected ? outputSize(inspected,
+    activeFormats.find(f => f.formatId === selectedFormatId) ?? activeFormats[0], kind, container,
+    !embedThumbnail && !embedMetadata && !embedSubtitles) : null;
 
   return (
     <div className="space-y-8">
       {/* Opening workspace bar */}
       <section aria-labelledby="download-heading" className="space-y-5 pt-2">
-        <div className="flex flex-wrap items-end justify-between gap-4">
+        <div className="workspace-hero">
           <div className="space-y-1.5">
             <p className="mono-label" style={{ color: 'var(--accent)' }}>
               01 / Universal Downloader
@@ -261,12 +302,15 @@ export function DownloadView({
             >
               Paste a link, keep it local.
             </h1>
+            <p className="workspace-intro">Inspect a source, choose your quality, and save the finished file.</p>
           </div>
 
-          <div
-            className="flex flex-wrap items-center gap-2"
-            aria-label="Download settings summary"
-          >
+          <div className="hero-art" aria-hidden="true">
+            <div className="hero-art-tile hero-art-video"><Film size={25} strokeWidth={1.5} /><span>VIDEO</span></div>
+            <div className="hero-art-tile hero-art-audio"><AudioLines size={24} strokeWidth={1.5} /><span>AUDIO</span></div>
+          </div>
+        </div>
+        <div className="workspace-status" aria-label="Download settings summary">
             {engine && (
               <span
                 className="status-chip"
@@ -288,9 +332,8 @@ export function DownloadView({
               </span>
             )}
             <span className="status-chip" data-tone="neutral">
-              {settings.concurrentFragments}x parallel
+            Up to {settings.concurrentFragments} fragments
             </span>
-          </div>
         </div>
 
         {/* Primary URL command bar */}
@@ -304,15 +347,6 @@ export function DownloadView({
               <strong>Web preview mode:</strong> browsers cannot save video files directly without a backend server.
             </p>
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                className="btn-primary"
-                style={{ minHeight: '32px', padding: '0 12px', fontSize: '12.5px' }}
-                onClick={() => void openExternalUrl(GITHUB_RELEASES_URL)}
-              >
-                <Download size={14} aria-hidden="true" />
-                <span>Get PC / Android app</span>
-              </button>
               <button
                 type="button"
                 className="btn-secondary"
@@ -411,13 +445,24 @@ export function DownloadView({
                   </>
                 ) : (
                   <>
-                    <Download size={16} aria-hidden="true" />
-                    <span>Download</span>
+                    <Link2 size={16} aria-hidden="true" />
+                    <span>Inspect</span>
                   </>
                 )}
               </button>
             </div>
           </div>
+
+          {inspecting && (
+            <div className="inspection-status" role="status">
+              <Loader2 size={16} className="animate-spin" aria-hidden="true" />
+              <span>Link detected · Identifying source · Inspecting media</span>
+              <button type="button" className="btn-ghost" onClick={() => {
+                    inspection.current?.abort(); revision.current++; inspectionTarget.current = '';
+                    setInspecting(false); setPlayerPending(false);
+              }}>Cancel</button>
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center justify-between gap-2 px-1">
             {canTryPlayer && (
@@ -438,7 +483,7 @@ export function DownloadView({
               </p>
             ) : (
               <p id="momo-url-hint" className="text-xs" style={{ color: 'var(--ink-muted)' }}>
-                Paste any link to see all quality options first.
+                Inspection and conversion may use the MOMO server. Your browser saves the finished file.
               </p>
             )}
             <button
@@ -448,7 +493,7 @@ export function DownloadView({
               onClick={onOpenSettings}
             >
               <FolderOpen size={13} aria-hidden="true" />
-              <span className="font-mono">{settings.downloadDir}</span>
+              <span className="font-mono">{web ? 'Browser downloads' : settings.downloadDir}</span>
             </button>
           </div>
         </form>
@@ -473,9 +518,10 @@ export function DownloadView({
                 placeItems: 'center',
               }}
             >
-              {inspected.thumbnail ? (
+              {inspected.thumbnail && failedThumbnail !== inspected.thumbnail ? (
                 <img
                   src={inspected.thumbnail}
+                  onError={() => setFailedThumbnail(inspected.thumbnail ?? null)}
                   alt={inspected.title}
                   style={{ width: '100%', height: '100%', objectFit: 'cover' }}
                 />
@@ -538,7 +584,7 @@ export function DownloadView({
                 <button
                   type="button"
                   className="btn-icon"
-                  onClick={() => setInspected(null)}
+                  onClick={() => { setInspected(null); inspectedTarget.current = ''; attemptedTarget.current = ''; }}
                   aria-label="Close media preview"
                 >
                   <X size={16} aria-hidden="true" />
@@ -561,7 +607,7 @@ export function DownloadView({
                   <button
                     type="button"
                     aria-pressed={kind === 'video'}
-                    disabled={inspected.direct?.kind === 'audio'}
+                    disabled={inspected.direct?.kind === 'audio' || (!inspected.isPlaylist && !inspected.videoFormats.length)}
                     onClick={() => setKind('video')}
                     className="btn-ghost"
                     style={{
@@ -600,7 +646,7 @@ export function DownloadView({
                     onChange={(e) => setContainer(e.target.value)}
                     style={{ minHeight: '36px', width: 'auto', minWidth: '88px', paddingBlock: '4px' }}
                   >
-                    {(kind === 'video' ? VIDEO_CONTAINERS : AUDIO_CONTAINERS).map((ext) => (
+                    {(kind === 'video' ? VIDEO_CONTAINERS : web ? ['mp3'] : AUDIO_CONTAINERS).map((ext) => (
                       <option key={ext} value={ext}>
                         {ext.toUpperCase()}
                       </option>
@@ -615,7 +661,7 @@ export function DownloadView({
                   Quality
                 </p>
                 <div className="flex flex-wrap gap-2" role="group" aria-label="Select quality">
-                  {activeFormats.map((fmt) => (
+                  {web && kind === 'audio' ? <span className="pill-btn">Best source · MP3 · {selectedSize}</span> : activeFormats.map((fmt) => (
                     <button
                       key={fmt.formatId}
                       type="button"
@@ -624,11 +670,9 @@ export function DownloadView({
                       onClick={() => setSelectedFormatId(fmt.formatId)}
                     >
                       <span>{fmt.label}</span>
-                      {fmt.filesize != null && (
-                        <span style={{ color: 'var(--ink-muted)', fontFamily: 'var(--font-mono)', fontSize: '11px' }}>
-                          {formatBytes(fmt.filesize)}
-                        </span>
-                      )}
+                      <span style={{ color: 'var(--ink-muted)', fontFamily: 'var(--font-mono)', fontSize: '11px' }}>
+                        {outputSize(inspected, fmt, kind, container, !embedThumbnail && !embedMetadata && !embedSubtitles)}
+                      </span>
                     </button>
                   ))}
                 </div>
@@ -671,15 +715,18 @@ export function DownloadView({
                   )}
                 </div>
 
+                <div className="download-action">
+                <span className="text-xs" style={{ color: 'var(--ink-muted)' }}>{selectedSize}</span>
                 <button
                   type="button"
                   className="btn-primary"
                   onClick={() => void handleQueueDownload()}
-                  disabled={starting}
+                  disabled={starting || submitted.has(JSON.stringify(downloadRequest()))}
                 >
                   <Download size={16} aria-hidden="true" />
-                  <span>{starting ? 'Adding…' : 'Download now'}</span>
+                  <span>{starting ? 'Adding…' : submitted.has(JSON.stringify(downloadRequest())) ? 'Added to queue' : 'Download now'}</span>
                 </button>
+                </div>
               </div>
             </div>
           </div>
@@ -706,10 +753,11 @@ export function DownloadView({
                     <button
                       type="button"
                       className="btn-secondary"
+                      disabled={starting || submitted.has(JSON.stringify(downloadRequest(entry.url, entry.title, entry.duration)))}
                       onClick={() => void handleQueueDownload(entry.url, entry.title, entry.duration)}
                     >
                       <Download size={14} aria-hidden="true" />
-                      <span>Queue</span>
+                      <span>{submitted.has(JSON.stringify(downloadRequest(entry.url, entry.title, entry.duration))) ? 'Added' : 'Queue'}</span>
                     </button>
                   </div>
                 ))}
@@ -743,6 +791,13 @@ export function DownloadView({
               <span>Clear finished</span>
             </button>
           )}
+        </div>
+
+        <div className="queue-summary" role="group" aria-label="Current queue statistics">
+          <div><span>Active downloads</span><strong>{queue.filter(t => isActiveStatus(t.status)).length}</strong></div>
+          <div><span>Transferred in queue</span><strong>{queue.length && !queue.some(t => t.downloadedBytes != null) ? '—' :
+            formatBytes(queue.reduce((sum, t) => sum + (t.downloadedBytes ?? 0), 0))}</strong></div>
+          <div><span>Latest transfer speed</span><strong>{queue.find(t => t.status === 'downloading' && t.speed)?.speed ?? '—'}</strong></div>
         </div>
 
         {queue.length === 0 ? (
@@ -810,7 +865,7 @@ export function DownloadView({
                           aria-label={`Retry ${task.title}`}
                         >
                           <RefreshCw size={14} aria-hidden="true" />
-                          <span>Retry</span>
+                          <span>{task.error?.includes('Inspect again') ? 'Refresh & retry' : 'Retry'}</span>
                         </button>
                       )}
                       {task.status === 'completed' && task.outputPath && inDesktop && (
@@ -833,7 +888,7 @@ export function DownloadView({
                           {task.outputPath.startsWith('http') ? 'Save' : 'Open'}
                         </button>
                       )}
-                      <button
+                      {<button
                         type="button"
                         className="btn-icon"
                         onClick={() => handleCopyUrl(task)}
@@ -841,7 +896,7 @@ export function DownloadView({
                         title={copiedId === task.id ? 'Copied' : 'Copy source URL'}
                       >
                         <Copy size={14} aria-hidden="true" />
-                      </button>
+                      </button>}
                       {!active && (
                         <button
                           type="button"
@@ -855,7 +910,7 @@ export function DownloadView({
                     </div>
                   </div>
 
-                  {task.status !== 'handedOff' && <>
+                  {!['failed', 'cancelled', 'handedOff'].includes(task.status) && <>
                   <div className="progress-track" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(task.progress)} aria-label={`${task.title} progress`}>
                     <div
                       className="progress-fill"
@@ -875,13 +930,21 @@ export function DownloadView({
                       ) : null}
                     </span>
                     <span>
-                      {task.speed ? `${task.speed}` : ''}
+                      {task.speed ? `${task.outputDir === 'Backend API' ? 'Server transfer' : 'Transfer'} · ${task.speed}` : ''}
+                      {task.status === 'downloading' && !task.downloadedBytes && !task.speed && 'Waiting for first byte'}
                       {task.speed && task.eta ? ' · ' : ''}
                       {task.eta ? `ETA ${task.eta}` : ''}
                     </span>
                   </div>
 
                   </>}
+                  {task.timings && task.status === 'completed' && (
+                    <p className="text-xs font-mono" style={{ color: 'var(--ink-muted)' }}>
+                      {task.timings.firstByteMs != null && `First byte ${task.timings.firstByteMs} ms · `}
+                      {task.timings.processingMs != null && `Processing ${task.timings.processingMs} ms · `}
+                      Total {task.timings.totalMs} ms
+                    </p>
+                  )}
                   {task.status === 'handedOff' && (
                     <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>
                       {task.outputPath?.startsWith('http')

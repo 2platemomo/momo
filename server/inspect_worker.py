@@ -1,26 +1,23 @@
 """Reusable isolated metadata process. A fresh YoutubeDL session owns each request."""
 import contextlib
-import ipaddress
 import json
+import os
+from pathlib import Path
 import shutil
 import subprocess
-import socket
 import sys
 import time
 import urllib.parse
 
 import yt_dlp
 
-resolve = socket.getaddrinfo
-def public_addresses(*args, **kwargs):
-    records = resolve(*args, **kwargs)
-    for record in records:
-        address = ipaddress.ip_address(record[4][0])
-        if not address.is_global or address.is_multicast or address.is_reserved:
-            raise OSError("Non-public destination")
-    return records
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from network_guard import install_network_guard, restrict_yt_dlp
+from media_pipeline import normalize_generic_formats
+from momo_native import PAGE_LIMIT, drop_unused_cookies, extract_native, is_unresolved_generic
+from yt_dlp.utils import DownloadError
 
-socket.getaddrinfo = public_addresses
+install_network_guard(allow_private=os.environ.get("MOMO_ALLOW_PRIVATE_HOSTS", "").lower() == "true")
 
 def detect_js_runtimes():
     node = shutil.which("node")
@@ -39,6 +36,33 @@ def detect_js_runtimes():
 
 JS_RUNTIMES = detect_js_runtimes()
 
+class InspectionYDL(yt_dlp.YoutubeDL):
+    """Keep a bounded copy of the requested HTML for the fallback."""
+    def __init__(self, options, page):
+        self.page = urllib.parse.urlsplit(page)
+        self.document = None
+        super().__init__(options)
+
+    def urlopen(self, request):
+        response = super().urlopen(request)
+        requested = urllib.parse.urlsplit(request if isinstance(request, str) else request.url)
+        final = urllib.parse.urlsplit(response.url)
+        def key(parts):
+            return (parts.scheme.lower(), parts.netloc.lower(), parts.path or "/", parts.query)
+        if (key(requested) == key(self.page) and final.netloc.lower() == self.page.netloc.lower()
+                and "html" in response.headers.get("Content-Type", "").lower()):
+            original_read = response.read
+            captured = bytearray()
+            def read(amount=None):
+                data = original_read(amount)
+                if len(captured) <= PAGE_LIMIT:
+                    captured.extend(data[:PAGE_LIMIT + 1 - len(captured)])
+                    if amount is None and len(captured) <= PAGE_LIMIT:
+                        self.document = (bytes(captured), response.url)
+                return data
+            response.read = read
+        return response
+
 def inspect(url, playlist):
     start = time.monotonic()
     options = dict(quiet=True, no_warnings=True, skip_download=True, cachedir=False,
@@ -52,13 +76,33 @@ def inspect(url, playlist):
         options["extractor_args"] = {"youtube": {"player_skip": ["initial_data"]}}
     if playlist:
         options.update(extract_flat='in_playlist', playlistend=100)
-    with yt_dlp.YoutubeDL(options) as ydl:
+    with InspectionYDL(options, url) as ydl:
+        restrict_yt_dlp(ydl)
         ready = time.monotonic()
-        info = ydl.extract_info(url, download=False)
+        try:
+            info = ydl.extract_info(url, download=False)
+        except DownloadError as exc:
+            # Only unsupported URLs may use the bounded HTML metadata fallback.
+            if playlist or "unsupported url" not in str(exc).lower():
+                raise
+            info = extract_native(url, document=ydl.document)
+            if info is None:
+                raise ValueError("No supported media format was found in the public player.") from None
+        if info and is_unresolved_generic(info):
+            # Do not present an HTML page as a downloadable video.
+            info = None if playlist else extract_native(url, document=ydl.document)
+            if info is None:
+                raise ValueError("No supported media format was found in the public player.")
         if not info:
             raise ValueError("Unavailable")
-        return dict(data=ydl.sanitize_info(info, remove_private_keys=True),
-                    init=round((ready-start)*1000), source=round((time.monotonic()-ready)*1000))
+        if info.get("has_drm"):
+            raise ValueError("Protected media is not supported")
+        if "formats" in info:
+            info["formats"] = [f for f in info["formats"] if not f.get("has_drm")]
+        info = normalize_generic_formats(ydl, info)
+        info = ydl.sanitize_info(info, remove_private_keys=True)
+        info = drop_unused_cookies(info)
+        return dict(data=info, init=round((ready-start)*1000), source=round((time.monotonic()-ready)*1000))
 
 for line in sys.stdin.buffer:
     try:

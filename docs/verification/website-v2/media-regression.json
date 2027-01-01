@@ -1,0 +1,173 @@
+{
+  "scope": "generated local media; platform is generic HTML, not live sites",
+  "latency_ms": {
+    "inspect_ms": {
+      "p50": 666,
+      "p95": 3412,
+      "p99": 3412
+    },
+    "cached_ms": {
+      "p50": 4,
+      "p95": 16,
+      "p99": 16
+    },
+    "init_ms": {
+      "p50": 43,
+      "p95": 64,
+      "p99": 64
+    },
+    "first_byte_ms": {
+      "p50": 6,
+      "p95": 25,
+      "p99": 25
+    }
+  },
+  "passed": 12,
+  "total": 12,
+  "cases": [
+    {
+      "group": "dash",
+      "case": 0,
+      "passed": true,
+      "inspect_ms": 481,
+      "cached_ms": 3,
+      "init_ms": 38,
+      "first_byte_ms": 10,
+      "bytes": 51324,
+      "transfer_MBps": 4.77,
+      "sha256": "3facb35de66a509fa5ba440e1f8e40ca8b298a17895d9651cb953a534046402d"
+    },
+    {
+      "group": "dash",
+      "case": 1,
+      "passed": true,
+      "inspect_ms": 721,
+      "cached_ms": 4,
+      "init_ms": 50,
+      "first_byte_ms": 6,
+      "bytes": 50472,
+      "transfer_MBps": 8.42,
+      "sha256": "c28096454773e4239c1dcad22fe454d64db3701d8b814f119054be73dc0a836a"
+    },
+    {
+      "group": "dash",
+      "case": 2,
+      "passed": true,
+      "inspect_ms": 698,
+      "cached_ms": 16,
+      "init_ms": 36,
+      "first_byte_ms": 7,
+      "bytes": 60734,
+      "transfer_MBps": 7.81,
+      "sha256": "c8fd1666f6d9c5cd1b860b1b2f010d63deb13829ab9c623ea0dea9fa0fae890c"
+    },
+    {
+      "group": "direct",
+      "case": 0,
+      "passed": true,
+      "inspect_ms": 3120,
+      "cached_ms": 4,
+      "init_ms": 46,
+      "first_byte_ms": 25,
+      "bytes": 51313,
+      "transfer_MBps": 2.01,
+      "sha256": "1c30750b4116d167b9129c50b04c505e99e647701950d22c4d22878c000a75e2"
+    },
+    {
+      "group": "direct",
+      "case": 1,
+      "passed": true,
+      "inspect_ms": 3412,
+      "cached_ms": 4,
+      "init_ms": 43,
+      "first_byte_ms": 7,
+      "bytes": 50470,
+      "transfer_MBps": 6.75,
+      "sha256": "758624e9686e48dfa7476534cfbd04020d40069993a89195f62df324fb5f6a70"
+    },
+    {
+      "group": "direct",
+      "case": 2,
+      "passed": true,
+      "inspect_ms": 666,
+      "cached_ms": 4,
+      "init_ms": 44,
+      "first_byte_ms": 6,
+      "bytes": 60723,
+      "transfer_MBps": 10.15,
+      "sha256": "2b4ea085124cb4924006e8737e968e4f34789821f74d652a383a66d3c73c7451"
+    },
+    {
+      "group": "hls",
+      "case": 0,
+      "passed": true,
+      "inspect_ms": 2866,
+      "cached_ms": 4,
+      "init_ms": 64,
+      "first_byte_ms": 5,
+      "bytes": 51721,
+      "transfer_MBps": 9.37,
+      "sha256": "abdd7850a32f3e947abfb78c4927a20d938e6289b7837e228a7803d3e5813a9a"
+    },
+    {
+      "group": "hls",
+      "case": 1,
+      "passed": true,
+      "inspect_ms": 480,
+      "cached_ms": 3,
+      "init_ms": 40,
+      "first_byte_ms": 22,
+      "bytes": 50869,
+      "transfer_MBps": 2.29,
+      "sha256": "7827f94754abaca31b7a3bd3759ffe6daee3f389c4da0417c174e52b85935383"
+    },
+    {
+      "group": "hls",
+      "case": 2,
+      "passed": true,
+      "inspect_ms": 522,
+      "cached_ms": 4,
+      "init_ms": 36,
+      "first_byte_ms": 6,
+      "bytes": 61131,
+      "transfer_MBps": 9.24,
+      "sha256": "ac9a386fcc5621f371d610b54655b825d990b9bcb5215a4444cb33f808246c6c"
+    },
+    {
+      "group": "platform",
+      "case": 0,
+      "passed": true,
+      "inspect_ms": 731,
+      "cached_ms": 5,
+      "init_ms": 52,
+      "first_byte_ms": 6,
+      "bytes": 51332,
+      "transfer_MBps": 7.69,
+      "sha256": "ea9d875b7412316aaaf4b2621f8536aa4011aa880c299ff3da488ebb19f469fe"
+    },
+    {
+      "group": "platform",
+      "case": 1,
+      "passed": true,
+      "inspect_ms": 528,
+      "cached_ms": 5,
+      "init_ms": 43,
+      "first_byte_ms": 5,
+      "bytes": 50480,
+      "transfer_MBps": 8.81,
+      "sha256": "63c8341f6984505ffaa3243a0fabad758b34e04ac43c9493b22410872214b0ea"
+    },
+    {
+      "group": "platform",
+      "case": 2,
+      "passed": true,
+      "inspect_ms": 526,
+      "cached_ms": 4,
+      "init_ms": 40,
+      "first_byte_ms": 4,
+      "bytes": 60742,
+      "transfer_MBps": 13.88,
+      "sha256": "392a1e36dc4c1a73000a178785243c805abd3f580d6a17657f3ebd6c107c4f4f"
+    }
+  ]
+}

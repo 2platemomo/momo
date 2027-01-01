@@ -4,7 +4,7 @@ services:
     runtime: docker
     dockerfilePath: ./server/Dockerfile
     dockerContext: ./server
-    healthCheckPath: /health
+    healthCheckPath: /ready
     plan: free
     envVars:
       - key: MOMO_ALLOWED_ORIGINS

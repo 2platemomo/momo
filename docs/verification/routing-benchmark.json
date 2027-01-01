@@ -1,0 +1,135 @@
+{
+  "scope": "loopback HTTP; proxy is not a deployed edge; browser tested separately",
+  "runs": 5,
+  "bytes": 1243557,
+  "median": {
+    "direct_http": {
+      "first_byte_ms": 1.77,
+      "transfer_ms": 3.74,
+      "MBps": 332.06
+    },
+    "local_streaming_proxy": {
+      "first_byte_ms": 13.46,
+      "transfer_ms": 15.95,
+      "MBps": 77.97
+    },
+    "backend": {
+      "end_to_end_ms": 1455.65,
+      "first_byte_ms": 14.07,
+      "transfer_ms": 19.77,
+      "MBps": 62.91
+    }
+  },
+  "samples": [
+    {
+      "route": "direct_http",
+      "first_byte_ms": 37.25,
+      "transfer_ms": 61.43,
+      "bytes": 1243557,
+      "MBps": 20.24
+    },
+    {
+      "route": "local_streaming_proxy",
+      "first_byte_ms": 3.45,
+      "transfer_ms": 5.99,
+      "bytes": 1243557,
+      "MBps": 207.47
+    },
+    {
+      "route": "backend",
+      "end_to_end_ms": 1980.56,
+      "first_byte_ms": 31.2,
+      "transfer_ms": 36.02,
+      "bytes": 1243557,
+      "MBps": 34.52
+    },
+    {
+      "route": "direct_http",
+      "first_byte_ms": 2.07,
+      "transfer_ms": 3.75,
+      "bytes": 1243557,
+      "MBps": 331.24
+    },
+    {
+      "route": "local_streaming_proxy",
+      "first_byte_ms": 13.46,
+      "transfer_ms": 15.95,
+      "bytes": 1243557,
+      "MBps": 77.97
+    },
+    {
+      "route": "backend",
+      "end_to_end_ms": 1463.61,
+      "first_byte_ms": 2.79,
+      "transfer_ms": 7.8,
+      "bytes": 1243557,
+      "MBps": 159.41
+    },
+    {
+      "route": "direct_http",
+      "first_byte_ms": 1.67,
+      "transfer_ms": 3.22,
+      "bytes": 1243557,
+      "MBps": 386.45
+    },
+    {
+      "route": "local_streaming_proxy",
+      "first_byte_ms": 17.56,
+      "transfer_ms": 19.69,
+      "bytes": 1243557,
+      "MBps": 63.15
+    },
+    {
+      "route": "backend",
+      "end_to_end_ms": 1438.83,
+      "first_byte_ms": 23.17,
+      "transfer_ms": 28.11,
+      "bytes": 1243557,
+      "MBps": 44.23
+    },
+    {
+      "route": "direct_http",
+      "first_byte_ms": 1.77,
+      "transfer_ms": 3.74,
+      "bytes": 1243557,
+      "MBps": 332.06
+    },
+    {
+      "route": "local_streaming_proxy",
+      "first_byte_ms": 14.48,
+      "transfer_ms": 16.96,
+      "bytes": 1243557,
+      "MBps": 73.32
+    },
+    {
+      "route": "backend",
+      "end_to_end_ms": 1446.6,
+      "first_byte_ms": 13.8,
+      "transfer_ms": 19.77,
+      "bytes": 1243557,
+      "MBps": 62.91
+    },
+    {
+      "route": "direct_http",
+      "first_byte_ms": 1.6,
+      "transfer_ms": 3.15,
+      "bytes": 1243557,
+      "MBps": 394.82
+    },
+    {
+      "route": "local_streaming_proxy",
+      "first_byte_ms": 2.6,
+      "transfer_ms": 4.33,
+      "bytes": 1243557,
+      "MBps": 287.32
+    },
+    {
+      "route": "backend",
+      "end_to_end_ms": 1455.65,
+      "first_byte_ms": 14.07,
+      "transfer_ms": 19.07,
+      "bytes": 1243557,
+      "MBps": 65.2
+    }
+  ]
+}

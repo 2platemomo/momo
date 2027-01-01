@@ -1,7 +1,7 @@
 import type { MediaKind } from '../types';
 
-export const ALLOWED_VIDEO_CONTAINERS = ['mp4', 'mkv', 'webm'] as const;
-export const ALLOWED_AUDIO_CONTAINERS = ['mp3', 'm4a', 'flac', 'opus', 'wav'] as const;
+export const ALLOWED_VIDEO_CONTAINERS = ['mp4'] as const;
+export const ALLOWED_AUDIO_CONTAINERS = ['mp3'] as const;
 export const ALLOWED_SUBTITLE_LANG_RE = /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})?(?:,[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})?)*$/;
 export const ALLOWED_FORMAT_ID_RE = /^(?:best|bestaudio|height:\d{3,4}|id:[a-zA-Z0-9._-]+)$/;
 

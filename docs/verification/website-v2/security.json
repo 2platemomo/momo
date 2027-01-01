@@ -1,0 +1,30 @@
+{
+  "history": {
+    "exit": 0,
+    "findings": []
+  },
+  "working_tree": {
+    "exit": 0,
+    "findings": []
+  },
+  "build": {
+    "exit": 0,
+    "findings": []
+  },
+  "npm": {
+    "exit": 0,
+    "vulnerabilities": {
+      "info": 0,
+      "low": 0,
+      "moderate": 0,
+      "high": 0,
+      "critical": 0,
+      "total": 0
+    }
+  },
+  "pip": {
+    "exit": 0,
+    "packages": 28,
+    "vulnerabilities": 0
+  }
+}

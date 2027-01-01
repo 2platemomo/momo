@@ -20,6 +20,44 @@ function isIdentityEncoded(res: Response): boolean {
   return !enc || enc === 'identity';
 }
 
+function validHeader(header: Uint8Array, ext: string): boolean {
+  if (header.length < 12) return false;
+  const prefix = String.fromCharCode(...header.subarray(0, 12));
+  return ext === 'webm'
+    ? header[0] === 26 && header[1] === 69 && header[2] === 223 && header[3] === 163
+    : ext === 'mp3'
+    ? prefix.startsWith('ID3') || (header[0] === 255 && (header[1] & 224) === 224)
+    : ['ftyp', 'moov', 'mdat', 'free', 'wide'].includes(prefix.slice(4, 8));
+}
+
+async function hasMediaPrefix(url: string, ext: string, size: number, signal: AbortSignal): Promise<boolean> {
+  const res = await fetch(url, { headers: { Range: 'bytes=0-31' }, credentials: 'omit',
+    redirect: 'error', referrerPolicy: 'no-referrer', signal });
+  const range = res.headers.get('content-range');
+  if (!res.body || !isIdentityEncoded(res) || normalizeMime(res.headers.get('content-type')) !== types[ext] ||
+      (res.status !== 200 && res.status !== 206) ||
+      (res.status === 206 && range !== `bytes 0-${Math.min(31, size - 1)}/${size}`) ||
+      (res.status === 200 && Number(res.headers.get('content-length')) !== size)) {
+    await res.body?.cancel();
+    return false;
+  }
+  const reader = res.body.getReader();
+  const header = new Uint8Array(12);
+  let count = 0;
+  try {
+    while (count < header.length) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const part = value.subarray(0, header.length - count);
+      header.set(part, count);
+      count += part.length;
+    }
+    return count === header.length && validHeader(header, ext);
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
 function safeBaseName(segment: string, ext: string): string {
   let decoded = segment;
   try {
@@ -45,6 +83,7 @@ export async function inspectDirect(url: string, signal?: AbortSignal): Promise<
   }
   const controller = new AbortController();
   const cancel = () => controller.abort();
+  if (signal?.aborted) cancel();
   signal?.addEventListener('abort', cancel);
   const timer = setTimeout(cancel, 2400);
   try {
@@ -65,15 +104,17 @@ export async function inspectDirect(url: string, signal?: AbortSignal): Promise<
     ) {
       return null;
     }
+    if (!(await hasMediaPrefix(canonicalUrl, ext, size, controller.signal))) return null;
     const title = safeBaseName(u.pathname.split('/').pop()!, ext);
     if (verified.size >= 50) verified.delete(verified.keys().next().value!);
     verified.set(canonicalUrl, { ext, size, expires: Date.now() + 300000 });
+    const kind = types[ext].startsWith('audio/') ? 'audio' : 'video';
     const info = parseYtDlpJsonToMediaInfo(canonicalUrl, {
       title,
       extractor_key: 'Direct',
-      formats: [{ ext, filesize: size }],
+      formats: [{ ext, filesize: size, vcodec: kind === 'video' ? 'unknown' : 'none',
+        acodec: kind === 'audio' ? 'unknown' : undefined }],
     });
-    const kind = types[ext].startsWith('audio/') ? 'audio' : 'video';
     info.direct = { kind, ext };
     const original = kind === 'audio' ? info.audioFormats[0] : info.videoFormats[0];
     Object.assign(original, { ext, filesize: size, label: 'Original', note: 'Unmodified source' });
@@ -152,14 +193,7 @@ export async function saveDirect(
       if (count < header.length) {
         header.set(value.subarray(0, header.length - count), count);
         if (count + value.length >= header.length) {
-          const prefix = String.fromCharCode(...header);
-          const valid =
-            item.ext === 'webm'
-              ? header[0] === 26 && header[1] === 69 && header[2] === 223 && header[3] === 163
-              : item.ext === 'mp3'
-              ? prefix.startsWith('ID3') || (header[0] === 255 && (header[1] & 224) === 224)
-              : ['ftyp', 'moov', 'mdat', 'free', 'wide'].includes(prefix.slice(4, 8));
-          if (!valid) throw new Error('Invalid media header.');
+          if (!validHeader(header, item.ext)) throw new Error('Invalid media header.');
         }
       }
       count += value.byteLength;

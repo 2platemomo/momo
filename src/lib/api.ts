@@ -32,41 +32,9 @@ import {
   validateBackendApiUrl,
   validateSafeMediaUrl,
 } from './security';
-import { checkForAppUpdate } from './updater';
-import type { AppUpdateInfo } from '../types';
 
 export const GITHUB_REPO_URL = 'https://github.com/2platemomo/momo';
-export const GITHUB_RELEASES_URL = 'https://github.com/2platemomo/momo/releases/latest';
-export const GITHUB_ORG_URL = 'https://github.com/2platemomo';
-export const APP_VERSION = '1.3.1';
-
-export async function lookupAppUpdate(): Promise<AppUpdateInfo | null> {
-  let abi: string | undefined;
-  if (isAndroidNative()) {
-    try {
-      const res = await MomoEngine.getDeviceAbi();
-      abi = res.abi;
-    } catch {
-      abi = undefined;
-    }
-  }
-  return checkForAppUpdate(APP_VERSION, abi);
-}
-
-export async function installAppUpdate(info: AppUpdateInfo): Promise<void> {
-  if (!isAndroidNative() || !info.apkUrl) {
-    await openExternalUrl(info.releaseUrl);
-    return;
-  }
-  if (!info.apkSha256) {
-    throw new Error('Release is missing SHA-256 digest verification.');
-  }
-  await MomoEngine.downloadAndInstallUpdate({
-    url: info.apkUrl,
-    expectedSha256: info.apkSha256,
-    version: info.version,
-  });
-}
+export const APP_VERSION = '2.0.0';
 
 const INSPECT_CACHE_TTL_MS = 5 * 60 * 1000;
 const INSPECT_CACHE_MAX = 50;
@@ -123,7 +91,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   embedSubtitles: false,
   subtitleLang: 'en',
   cookiesFromBrowser: 'none',
-  theme: 'paper',
+  theme: 'obsidian',
   backendApiUrl: '',
   backendApiKey: '',
 };
@@ -259,14 +227,23 @@ export async function subscribeDownloadEvents(
   };
 }
 
+let webBackendKey = '';
+let webBackendKeyUrl = '';
 function readCurrentSettingsSync(): AppSettings {
-  return { ...DEFAULT_SETTINGS, ...readLocal<Partial<AppSettings>>(STORAGE_KEYS.settings, {}) };
+  const stored = readLocal<Partial<AppSettings>>(STORAGE_KEYS.settings, {});
+  if (getRuntimeLabel() !== 'web') return { ...DEFAULT_SETTINGS, ...stored };
+  const url = (stored.backendApiUrl ?? '').trim();
+  if (stored.backendApiKey) {
+    webBackendKey = stored.backendApiKey;
+    webBackendKeyUrl = url;
+    writeLocal(STORAGE_KEYS.settings, { ...stored, backendApiKey: '' });
+  }
+  if (webBackendKeyUrl !== url) webBackendKey = '';
+  return { ...DEFAULT_SETTINGS, ...stored, defaultVideoContainer: 'mp4', defaultAudioFormat: 'mp3', backendApiKey: webBackendKey };
 }
 
-const DEFAULT_BACKEND_API_URL =
-  typeof import.meta !== 'undefined' && import.meta.env?.VITE_DEFAULT_BACKEND_URL
-    ? String(import.meta.env.VITE_DEFAULT_BACKEND_URL).trim()
-    : '';
+const DEFAULT_BACKEND_API_URL = String(import.meta.env?.VITE_DEFAULT_BACKEND_URL ||
+  (import.meta.env?.PROD ? 'https://momo-api-kzcu.onrender.com' : '')).trim();
 
 function getEffectiveBackendSettings(settings: AppSettings): AppSettings {
   const userUrl = (settings.backendApiUrl ?? '').trim();
@@ -275,6 +252,10 @@ function getEffectiveBackendSettings(settings: AppSettings): AppSettings {
   if (!DEFAULT_BACKEND_API_URL || isAndroidNative()) return settings;
   // Never forward a user's personal API key to the build-time default backend.
   return { ...settings, backendApiUrl: DEFAULT_BACKEND_API_URL, backendApiKey: '' };
+}
+
+export function getGuardianBackendUrl(): string {
+  return getEffectiveBackendSettings(readCurrentSettingsSync()).backendApiUrl ?? '';
 }
 
 function hasConfiguredBackend(settings: AppSettings): boolean {
@@ -363,7 +344,13 @@ export async function saveSettings(settings: AppSettings): Promise<AppSettings> 
     backendApiUrl: (settings.backendApiUrl ?? '').trim(),
     backendApiKey: (settings.backendApiKey ?? '').trim(),
   };
-  writeLocal(STORAGE_KEYS.settings, normalized);
+  if (getRuntimeLabel() === 'web') {
+    webBackendKey = normalized.backendApiKey ?? '';
+    webBackendKeyUrl = normalized.backendApiUrl ?? '';
+    writeLocal(STORAGE_KEYS.settings, { ...normalized, backendApiKey: '' });
+  } else {
+    writeLocal(STORAGE_KEYS.settings, normalized);
+  }
   pendingInspections.clear();
   inspectCache.clear();
   return normalized;
@@ -445,7 +432,26 @@ export async function getQueue(): Promise<DownloadTask[]> {
   return [...localQueue];
 }
 
+const startingDownloads = new Map<string, Promise<DownloadTask>>();
+function downloadKey(r: DownloadRequest): string {
+  return JSON.stringify([r.url.trim(), r.kind, r.formatId, r.container, r.embedThumbnail,
+    r.embedMetadata, r.embedSubtitles, r.subtitleLang || 'en']);
+}
+
 export async function startDownload(request: DownloadRequest): Promise<DownloadTask> {
+  const key = downloadKey(request);
+  const active = localQueue.find(t => ['queued', 'fetching', 'downloading', 'merging', 'validating'].includes(t.status)
+    && downloadKey(t.request) === key);
+  if (active) return active;
+  const pending = startingDownloads.get(key);
+  if (pending) return pending;
+  const operation = startDownloadInternal(request);
+  startingDownloads.set(key, operation);
+  try { return await operation; }
+  finally { if (startingDownloads.get(key) === operation) startingDownloads.delete(key); }
+}
+
+async function startDownloadInternal(request: DownloadRequest): Promise<DownloadTask> {
   const checked = validateSafeMediaUrl(request.url);
   if (!checked.ok) {
     throw new Error(checked.error);
@@ -453,8 +459,8 @@ export async function startDownload(request: DownloadRequest): Promise<DownloadT
   const safeRequest: DownloadRequest = {
     ...request,
     url: checked.url,
-    container: sanitizeContainer(request.kind, request.container),
-    formatId: sanitizeFormatId(request.kind, request.formatId),
+    container: getRuntimeLabel() === 'web' ? (request.kind === 'audio' ? 'mp3' : 'mp4') : sanitizeContainer(request.kind, request.container),
+    formatId: getRuntimeLabel() === 'web' && request.kind === 'audio' ? 'bestaudio' : sanitizeFormatId(request.kind, request.formatId),
     subtitleLang: sanitizeSubtitleLang(request.subtitleLang),
   };
 
@@ -539,7 +545,7 @@ export async function startDownload(request: DownloadRequest): Promise<DownloadT
     void saveDirect(safeRequest,direct,controller.signal,n=>{
       if (controller.signal.aborted || performance.now()-last<120) return;
       last=performance.now();
-      emitTask({...task,status:'downloading',downloadedBytes:n,progress:n*100/direct.size,
+      emitTask({...task,status:'downloading',downloadedBytes:n,progress:Math.min(99,n*100/direct.size),
         speed: (n / Math.max(1,last-startedAt) / 1000).toFixed(2)+' MB/s'});
     }).then(result=>{
       if (!controller.signal.aborted) emitTask({...task,status:result==='handoff'?'handedOff':'completed',
@@ -555,6 +561,19 @@ export async function startDownload(request: DownloadRequest): Promise<DownloadT
   if (hasConfiguredBackend(settings)) {
     const boundSettings: AppSettings = { ...getEffectiveBackendSettings(settings) };
     const { jobId } = await startBackendDownload(safeRequest, boundSettings);
+    return trackBackendDownload(jobId, safeRequest, boundSettings, formatLabel);
+  }
+
+  if (isIosNative()) {
+    throw new Error('Configure your HTTPS MOMO Backend API URL in Settings to download on iOS.');
+  }
+
+  throw new Error(
+    'Connect your HTTPS MOMO Backend API in Settings to download this media.'
+  );
+}
+
+function trackBackendDownload(jobId: string, safeRequest: DownloadRequest, boundSettings: AppSettings, formatLabel: string): DownloadTask {
     backendJobSettings.set(jobId, boundSettings);
     const task: DownloadTask = {
       id: jobId,
@@ -625,6 +644,7 @@ export async function startDownload(request: DownloadRequest): Promise<DownloadT
           eta: state.eta ?? null,
           downloadedBytes: state.downloadedBytes ?? null,
           totalBytes: state.totalBytes ?? null,
+          timings: state.timings,
           outputPath: state.fileUrl ?? cur.outputPath,
           error: state.error ?? null,
           completedAt: !browserHandoff && state.status === 'completed' ? new Date().toISOString() : null,
@@ -653,15 +673,6 @@ export async function startDownload(request: DownloadRequest): Promise<DownloadT
     const initialTimer = window.setTimeout(() => void runPoll(), 0);
     pollTimers.set(jobId, initialTimer);
     return task;
-  }
-
-  if (isIosNative()) {
-    throw new Error('Configure your HTTPS MOMO Backend API URL in Settings to download on iOS.');
-  }
-
-  throw new Error(
-    'This website cannot save video files directly to your PC without a server. Use the free MOMO Desktop/Android app from GitHub Releases, or connect your HTTPS Backend API in Settings.'
-  );
 }
 
 export async function cancelDownload(id: string): Promise<void> {
@@ -693,6 +704,14 @@ export async function retryDownload(id: string): Promise<DownloadTask> {
   const existing = localQueue.find((t) => t.id === id);
   if (!existing) throw new Error('Task not found.');
   // Keep original task until replacement starts successfully.
+  if (getRuntimeLabel() === 'web' && existing.error?.includes('Inspect again')) {
+    try { await inspectUrl(existing.url, true); }
+    catch (error) {
+      const failed = { ...existing, status: 'failed' as const,
+        error: error instanceof Error ? error.message : 'Could not refresh the source.' };
+      emitTask(failed); return failed;
+    }
+  }
   const started = await startDownload(existing.request);
   localQueue = localQueue.filter((t) => t.id !== id);
   return started;
@@ -712,7 +731,7 @@ export async function clearFinished(): Promise<void> {
     return tauriInvoke<void>('clear_finished');
   }
   localQueue = localQueue.filter(
-    (t) => t.status === 'queued' || t.status === 'downloading' || t.status === 'merging'
+    (t) => t.status === 'queued' || t.status === 'fetching' || t.status === 'downloading' || t.status === 'merging' || t.status === 'validating'
   );
 }
 

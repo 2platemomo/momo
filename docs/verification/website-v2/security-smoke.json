@@ -1,0 +1,66 @@
+[
+  {
+    "check": "minimal readiness probe",
+    "pass": true
+  },
+  {
+    "check": "health requires authentication",
+    "pass": true
+  },
+  {
+    "check": "authenticated health",
+    "pass": true
+  },
+  {
+    "check": "no-store response",
+    "pass": true
+  },
+  {
+    "check": "nosniff response",
+    "pass": true
+  },
+  {
+    "check": "reject unsafe URL 5",
+    "pass": true
+  },
+  {
+    "check": "reject unsafe URL 6",
+    "pass": true
+  },
+  {
+    "check": "reject unsafe URL 7",
+    "pass": true
+  },
+  {
+    "check": "reject unsafe URL 8",
+    "pass": true
+  },
+  {
+    "check": "reject unsafe URL 9",
+    "pass": true
+  },
+  {
+    "check": "reject unsafe URL 10",
+    "pass": true
+  },
+  {
+    "check": "oversize JSON",
+    "pass": true
+  },
+  {
+    "check": "unknown job",
+    "pass": true
+  },
+  {
+    "check": "invalid file token",
+    "pass": true
+  },
+  {
+    "check": "untrusted origin denied",
+    "pass": true
+  },
+  {
+    "check": "configured origin allowed",
+    "pass": true
+  }
+]

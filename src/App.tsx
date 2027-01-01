@@ -1,11 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { Download, X } from 'lucide-react';
 import { DownloadView } from './components/DownloadView';
+import { ActivityView } from './components/ActivityView';
 import { Header } from './components/Header';
 import { LibraryView } from './components/LibraryView';
 import { SettingsView } from './components/SettingsView';
 import {
-  APP_VERSION,
   cancelDownload,
   clearFinished,
   clearHistory,
@@ -15,9 +14,6 @@ import {
   getQueue,
   getSettings,
   inspectUrl,
-  installAppUpdate,
-  lookupAppUpdate,
-  openExternalUrl,
   removeHistoryItem,
   removeTask,
   retryDownload,
@@ -26,10 +22,8 @@ import {
   subscribeDownloadEvents,
 } from './lib/api';
 import { isActiveStatus } from './lib/format';
-import { isAndroidNative } from './lib/mobile';
 import type {
   AppSettings,
-  AppUpdateInfo,
   AppView,
   DownloadRequest,
   DownloadTask,
@@ -41,15 +35,15 @@ const INITIAL_SETTINGS: AppSettings = {
   defaultVideoQuality: 'best',
   defaultVideoContainer: 'mp4',
   defaultAudioFormat: 'mp3',
-  concurrentFragments: isAndroidNative() ? 4 : 8,
-  maxConcurrentDownloads: isAndroidNative() ? 2 : 3,
+  concurrentFragments: 8,
+  maxConcurrentDownloads: 3,
   useAria2cIfAvailable: false,
   embedThumbnail: false,
   embedMetadata: true,
   embedSubtitles: false,
   subtitleLang: 'en',
   cookiesFromBrowser: 'none',
-  theme: 'paper',
+  theme: document.documentElement.dataset.theme === 'paper' ? 'paper' : 'obsidian',
   backendApiUrl: '',
   backendApiKey: '',
 };
@@ -60,9 +54,6 @@ export function App() {
   const [engine, setEngine] = useState<EngineStatus | null>(null);
   const [queue, setQueue] = useState<DownloadTask[]>([]);
   const [history, setHistory] = useState<DownloadTask[]>([]);
-  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
-  const [installingUpdate, setInstallingUpdate] = useState(false);
-  const [updateError, setUpdateError] = useState<string | null>(null);
   const urlInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -74,6 +65,8 @@ export function App() {
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', settings.theme);
+    document.querySelector('meta[name="theme-color"]')?.setAttribute(
+      'content', settings.theme === 'paper' ? '#F5F3EE' : '#0E0E0D');
   }, [settings.theme]);
 
   useEffect(() => {
@@ -87,16 +80,9 @@ export function App() {
       ]);
       if (disposed) return;
       setSettings(loadedSettings);
-      if (getRuntimeLabel() !== 'web') void getEngineStatus().then(value => { if (!disposed) setEngine(value); }).catch(() => {});
       setQueue(loadedQueue);
       setHistory(loadedHistory);
 
-      // Silently check GitHub Releases for a newer MOMO version on launch.
-      if (getRuntimeLabel() === 'web') return;
-      const available = await lookupAppUpdate().catch(() => null);
-      if (!disposed && available) {
-        setUpdateInfo(available);
-      }
     })();
 
     let unsubscribe: (() => void) | undefined;
@@ -123,7 +109,7 @@ export function App() {
     };
   }, []);
 
-  // Keyboard shortcuts: Ctrl/Cmd+K focuses URL input, Alt+1..3 switches views.
+  // Keyboard shortcuts: Ctrl/Cmd+K focuses URL input.
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
@@ -133,7 +119,8 @@ export function App() {
       } else if (e.altKey) {
         if (e.key === '1') setView('download');
         else if (e.key === '2') setView('library');
-        else if (e.key === '3') setView('settings');
+        else if (e.key === '3') setView('activity');
+        else if (e.key === '4') setView('settings');
       }
     }
     window.addEventListener('keydown', onKeyDown);
@@ -156,27 +143,10 @@ export function App() {
     setQueue((prev) => [task, ...prev.filter((t) => t.id !== task.id)]);
   }
 
-  async function handleInstallUpdate() {
-    if (!updateInfo) return;
-    setInstallingUpdate(true);
-    setUpdateError(null);
-    try {
-      if (isAndroidNative() && updateInfo.apkUrl) {
-        await installAppUpdate(updateInfo);
-      } else {
-        await openExternalUrl(updateInfo.releaseUrl);
-      }
-    } catch (err) {
-      setUpdateError(err instanceof Error ? err.message : 'Update failed.');
-    } finally {
-      setInstallingUpdate(false);
-    }
-  }
-
   const activeCount = queue.filter((t) => isActiveStatus(t.status)).length;
 
   return (
-    <div className="app-shell">
+    <div className="app-shell app-shell-web">
       <Header
         activeView={view}
         onNavigate={setView}
@@ -186,52 +156,6 @@ export function App() {
       />
 
       <main className="app-container flex-1 py-6 space-y-4">
-        {updateInfo && (
-          <div
-            role="status"
-            className="surface-panel p-3.5 flex flex-wrap items-center justify-between gap-3"
-            style={{ borderColor: 'var(--accent)', background: 'var(--accent-soft)' }}
-          >
-            <div className="min-w-0 space-y-0.5">
-              <p className="text-sm font-semibold">
-                Update available: MOMO v{updateInfo.version}
-                <span className="font-mono text-xs ml-2" style={{ color: 'var(--ink-muted)' }}>
-                  (current v{APP_VERSION})
-                </span>
-              </p>
-              {updateError ? (
-                <p className="text-xs" style={{ color: 'var(--status-err)' }}>
-                  {updateError}
-                </p>
-              ) : (
-                <p className="text-xs truncate" style={{ color: 'var(--ink-secondary)' }}>
-                  SHA-256 verified release from GitHub.
-                </p>
-              )}
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                className="btn-primary"
-                style={{ minHeight: '34px', padding: '0 12px', fontSize: '13px' }}
-                disabled={installingUpdate}
-                onClick={() => void handleInstallUpdate()}
-              >
-                <Download size={14} aria-hidden="true" />
-                <span>{installingUpdate ? 'Downloading…' : isAndroidNative() && updateInfo.apkUrl ? 'Update now' : 'View update'}</span>
-              </button>
-              <button
-                type="button"
-                className="btn-icon"
-                aria-label="Dismiss update notice"
-                onClick={() => setUpdateInfo(null)}
-              >
-                <X size={14} aria-hidden="true" />
-              </button>
-            </div>
-          </div>
-        )}
-
         <div hidden={view !== 'download'}>
           <DownloadView
             settings={settings}
@@ -245,7 +169,7 @@ export function App() {
             }}
             onRetry={async (id) => {
               const retried = await retryDownload(id);
-              setQueue((prev) => [retried, ...prev.filter((t) => t.id !== id)]);
+              setQueue((prev) => [retried, ...prev.filter((t) => t.id !== id && t.id !== retried.id)]);
             }}
             onRemove={async (id) => {
               await removeTask(id);
@@ -258,6 +182,8 @@ export function App() {
             onOpenSettings={() => setView('settings')}
           />
         </div>
+
+        {view === 'activity' && <ActivityView queue={queue} />}
 
         {view === 'library' && (
           <LibraryView
@@ -281,8 +207,6 @@ export function App() {
           <SettingsView
             settings={settings}
             engine={engine}
-            updateInfo={updateInfo}
-            onUpdateFound={setUpdateInfo}
             onSave={handleSaveSettings}
             onRefreshEngine={async () => {
               setEngine(await getEngineStatus());

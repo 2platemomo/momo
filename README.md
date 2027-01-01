@@ -1,130 +1,63 @@
 <div align="center">
-
-<img src="./assets/momo-logo.png" alt="MOMO Logo" width="112" />
-
-# MOMO
-
-**Fast, open-source, cross-platform video & audio downloader.**  
-Powered by Rust, Tauri v2, React 19, Capacitor, `yt-dlp`, and `FFmpeg` — built by **[2platemomo](https://github.com/2platemomo)**.
-
-[![Latest Release](https://img.shields.io/github/v/release/2platemomo/momo?style=flat-square&color=C83226&label=Release)](https://github.com/2platemomo/momo/releases/latest)
-[![Build MOMO](https://img.shields.io/github/actions/workflow/status/2platemomo/momo/build.yml?branch=main&style=flat-square&label=Desktop%20%26%20Rust)](https://github.com/2platemomo/momo/actions/workflows/build.yml)
-[![Build Mobile](https://img.shields.io/github/actions/workflow/status/2platemomo/momo/build-mobile.yml?branch=main&style=flat-square&label=Android%20%26%20iOS)](https://github.com/2platemomo/momo/actions/workflows/build-mobile.yml)
-[![Web App](https://img.shields.io/badge/Web%20App-momo--video.pages.dev-111110?style=flat-square)](https://momo-video.pages.dev)
-[![License: MIT](https://img.shields.io/badge/License-MIT-F5F3EE?style=flat-square&labelColor=111110)](./LICENSE)
-
+  <img src="public/momo-logo.png" width="64" height="64" alt="MOMO logo">
+  <h1>momo</h1>
+  <p>A lightweight web video and MP3 downloader by 2platemomo.</p>
+  <p><a href="https://momo-video.pages.dev/">Open MOMO</a> | <a href="SECURITY.md">Security</a> | <a href="CONTRIBUTING.md">Contribute</a></p>
 </div>
 
----
+## Website
 
-## Downloads (Latest: `v1.3.1`)
+![MOMO desktop video workspace](docs/screenshots/web-desktop.png)
 
-| Platform | Artifacts | Runtime Engine |
-| --- | --- | --- |
-| **Windows x64** | [`MOMO_1.3.1_x64-setup.exe`](https://github.com/2platemomo/momo/releases/latest) · [`MOMO_1.3.1_x64_en-US.msi`](https://github.com/2platemomo/momo/releases/latest) | Native Rust + Tauri v2 + `yt-dlp` + `FFmpeg` |
-| **Android** | [`MOMO-v1.3.1-android-arm64.apk`](https://github.com/2platemomo/momo/releases/latest) (recommended) · `armv7` · `universal` | On-device `yt-dlp` (warm single-use Python interpreter) + `FFmpeg` + direct progressive MP4 streaming |
-| **iOS** | [`MOMO-v1.3.1-ios-unsigned.ipa`](https://github.com/2platemomo/momo/releases/latest) | Unsigned `.ipa` (AltStore / Sideloadly / TrollStore) connected to a self-hosted HTTPS backend |
-| **Web** | [momo-video.pages.dev](https://momo-video.pages.dev) | Browser preview UI, or connect your own HTTPS backend from **Settings** |
+- Paste a media link to inspect it. Select a format and explicitly start a download.
+- Save MP4 video or MP3 audio through your browser. The browser controls the destination.
+- Track download progress, measured transfer speed and errors in the queue.
+- Obsidian Dark is the default theme. Rice Paper is available in the appearance control.
 
-Every release asset published on GitHub includes a platform-generated **SHA-256 digest** so downloads and in-app Android updates can be verified before install.
+MOMO supports sources that expose downloadable media. Availability, formats and speed depend on the source and hosting. Use it only for media you own or have permission to download. MOMO does not bypass authentication, DRM, geographic restrictions or provider controls.
 
----
+## Run locally
 
-## Highlights & `v1.3.1` Changes
+Install Node.js 22+, Python 3.12+, FFmpeg and ffprobe. Ensure they are on PATH.
 
-- **Quality-first workflow:** Pasting a link inspects available resolutions first (`Best available` default) with a conditional clear (`×`) button, stale-result guards, and deduplicated concurrent inspections across Web, Desktop, and Android.
-- **Faster inspection & first bytes:**
-  - Bounded 5-minute metadata cache (`--load-info-json` via short-lived private temp files, with automatic fresh retry if a cached CDN URL expires).
-  - YouTube fast single-video probe (`player_skip=initial_data,js`) with automatic fallback to the full extractor when HD video or audio is missing.
-  - Android **WarmEngine**: single-use pre-warmed Python/`yt-dlp` interpreter (no shared site state, app-private engine snapshot so background updates never corrupt in-flight runs).
-  - Android **DirectMp4**: streams eligible progressive HTTPS MP4s straight to storage with `ftyp` signature, length, and validated `Range`/`If-Range` checks before handing off to `yt-dlp` fallback.
-  - Android optional **Open player**: user-initiated sandboxed WebView for interactive public pages (no JS bridge, no injected scripts, no cookie export) plus standard public Vimeo/Dailymotion metadata fallback.
-- **Zero-clutter UI:** Unified Sumi-e Ink & Obsidian theme (`Instrument Serif`, `DM Sans`, `JetBrains Mono`) with 3 tabs (**Download**, **Library**, **Settings**).
-- **Automatic maintenance:** Background `yt-dlp` nightly updates on Android (dual-stack OS networking, `--continue` resume, throttled live progress) and SHA-256-verified in-app APK updater pinned strictly to `2platemomo/momo` GitHub Releases.
+```sh
+npm ci
+python -m pip install -r server/requirements.txt
+python scripts/dev-local.py --foreground
+```
 
----
+Open http://127.0.0.1:5174/ . The local API runs on port 8766. Logs are stored in .cache/dev-preview-5174. Use Ctrl+C to stop the supervisor.
+
+## Verify
+
+```sh
+npm test
+npm run build
+python -m unittest discover -s server -p "test_*.py"
+python scripts/web-api-smoke.py
+python scripts/media-regression.py --cases-per-group 3 --workers 2
+```
+
+The smoke and regression scripts use generated media and isolated loopback servers. The optional live smoke downloads a silent NASA visualization and fully decodes the result. Start the local preview first.
+
+```sh
+python scripts/live-video-smoke.py --api http://127.0.0.1:8766
+```
+
+NASA visualization credit belongs to NASA/Goddard Space Flight Center Conceptual Image Lab. See the [source page](https://svs.gsfc.nasa.gov/20068) and [usage guidance](https://svs.gsfc.nasa.gov/help/).
+
+## Deployment
+
+Build the frontend with npm run build and publish dist/ to Cloudflare Pages. Set VITE_DEFAULT_BACKEND_URL at build time to your HTTPS API origin. Deploy server/ using its Dockerfile or the root render.yaml blueprint. Configure MOMO_ALLOWED_ORIGINS for your website and keep credentials in the host secret manager. The Render blueprint uses the free plan, which has resource and cold-start limits.
+
+The public distribution is website-only. Historical native source and Git history remain available. Native build workflows are disabled.
 
 ## Architecture
 
-```text
-src/            React 19 + Vite 6 + TypeScript + Tailwind v4 UI & shared client API
-src-tauri/      Rust + Tauri v2 desktop app (commands, downloader, engine, storage)
-android/        Capacitor 7 + native Java plugin (MomoEngine, WarmEngine, DirectMp4, PlayerWindow)
-ios/            Capacitor 7 iOS workspace (connects to a self-hosted HTTPS backend)
-server/         Optional hardened FastAPI backend for iOS / remote Web mode
-tests/          Vitest unit tests (formatters, security validators, updater)
-```
+The React and Vite frontend calls the FastAPI backend for inspection and processing. The backend uses yt-dlp and FFmpeg, validates public network destinations and verifies output containers. See [SECURITY.md](SECURITY.md) for trust boundaries and deployment safeguards.
 
----
+Release and verification details are in [CHANGELOG.md](CHANGELOG.md) and [docs/verification/website-v2](docs/verification/website-v2/).
 
-## Security Model
+## License
 
-MOMO ships **no hardcoded API keys, tokens, credentials, or signing keystores** in source control or client bundles.
-
-- **Input & command safety:** Strict `http://`/`https://`-only URL validation across TypeScript, Rust, Java, and Python — blocks embedded credentials, control characters, oversized URLs (>2048 chars), and leading `-` flag injection; always passes `--` before target URLs; never uses `shell=True`.
-- **IPC & allowlist boundaries:** Rust, Java, and Python independently enforce allowlists for containers (`mp4`, `mkv`, `webm`, `mp3`, `m4a`, `flac`, `opus`, `wav`), format IDs, subtitle language codes, and browser-cookie names; thumbnails are restricted to `http://`/`https://`.
-- **Transport & WebView hardening:** Strict CSP meta tag + Cloudflare `_headers` (`HSTS`, `CSP`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`), `android:allowBackup="false"`, `usesCleartextTraffic="false"`, `network_security_config.xml`, and `webContentsDebuggingEnabled: false`.
-- **Verified Android updates:** In-app updater accepts only `https://github.com/2platemomo/momo/releases/download/...apk`, rejects non-HTTPS redirects, enforces a 260 MB cap, and checks constant-time `SHA-256` (`MessageDigest.isEqual`) before invoking the package installer.
-- **Self-hosted backend protections (`./server`):** DNS SSRF checks against private/loopback/link-local/metadata IPs on initial and redirected requests (`_SafeRedirectHandler`), constant-time Bearer key verification, domain-separated HMAC-signed short-lived download tokens (so saved file links never expose `MOMO_API_KEY`), path-traversal guards, 2 MB feed caps, and automatic job TTL cleanup.
-- **Secret hygiene:** `.env`, `*.key`, `*.pem`, `*.keystore`, `*.jks`, and logs are gitignored; `npm audit --omit=dev` passes with **0 vulnerabilities**.
-
-To report a security issue, open a private report or issue on [GitHub](https://github.com/2platemomo/momo/issues) without posting live credentials, tokens, or signed media URLs.
-
----
-
-## Self-Hosted Backend API (Optional — Required for iOS)
-
-Apple prohibits embedding `yt-dlp`/Python binaries in iOS apps. If you use iOS (or want remote Web downloads), deploy `./server` behind HTTPS (for example, Caddy, Nginx, or a managed TLS proxy) and keep your API key in an untracked secret file or environment manager — **never commit keys or paste them into public issues/screenshots**.
-
-```bash
-# Create an untracked .env file locally (gitignored) with a strong random secret:
-#   MOMO_API_KEY=<generate-a-long-random-value>
-#   MOMO_ALLOWED_ORIGINS=https://your-allowed-origin.example
-
-docker build -t momo-api ./server
-docker run -d --name momo-api -p 127.0.0.1:8080:8080 \
-  --env-file ./server/.env \
-  momo-api
-```
-
-Then configure the public HTTPS URL (and key, stored only on your device) in **MOMO → Settings → Backend API** and run **Test API**. See [`server/README.md`](./server/README.md) for deployment details.
-
----
-
-## Local Development & Verification
-
-```powershell
-# Frontend (Web)
-npm.cmd ci
-npm.cmd run typecheck
-npm.cmd test
-npm.cmd run build
-npm.cmd audit --omit=dev
-
-# Desktop (Rust / Tauri v2)
-cargo test --manifest-path src-tauri/Cargo.toml
-
-# Backend API (Python)
-python -m unittest discover -s server -p "test_*.py" -v
-```
-
-> Android APK and iOS unsigned `.ipa` builds run automatically in GitHub Actions ([`build-mobile.yml`](./.github/workflows/build-mobile.yml)). Desktop builds run via [`build.yml`](./.github/workflows/build.yml) on `v*` release tags.
-
----
-
-## Scope & Known Limitations
-
-- Public links only — login-gated, DRM-protected, or restricted streams are not bypassed.
-- Extraction speed and format availability vary by site, region, CDN, and upstream `yt-dlp` updates.
-- Physical ARM64 Android transfer speeds should be benchmarked on your own network; emulator timings are not production guarantees.
-- No API keys or backend services are operated by this repository for the public Web preview (`momo-video.pages.dev`).
-
----
-
-## Links & License
-
-- **Web App:** [https://momo-video.pages.dev](https://momo-video.pages.dev)
-- **Releases:** [https://github.com/2platemomo/momo/releases/latest](https://github.com/2platemomo/momo/releases/latest)
-- **Source & Issues:** [https://github.com/2platemomo/momo](https://github.com/2platemomo/momo)
-
-Released under the [MIT License](./LICENSE) © 2026 [2platemomo](https://github.com/2platemomo).
+MOMO is distributed under the [MIT license](LICENSE). Third-party notices are in [public/third-party-notices.txt](public/third-party-notices.txt).

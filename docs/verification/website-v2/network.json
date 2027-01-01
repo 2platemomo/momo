@@ -1,0 +1,118 @@
+{
+  "vantage": "local machine, sequential new connections; no regional instances provisioned",
+  "note": "Synthetic throughput is not source or MOMO throughput. Phase differences can be unavailable with proxies or redirects.",
+  "results": {
+    "pages": [
+      {
+        "http": 200,
+        "dns_s": 0.046139,
+        "connect_s": 0.07086,
+        "tls_s": 0.15114,
+        "first_byte_s": 0.25806,
+        "total_s": 0.25812,
+        "bytes": 1654,
+        "bytes_per_s": 6407,
+        "tcp_phase_s": 0.024721,
+        "tls_phase_s": 0.08028,
+        "curl_exit": 0
+      },
+      {
+        "http": 200,
+        "dns_s": 0.007743,
+        "connect_s": 0.150751,
+        "tls_s": 0.240326,
+        "first_byte_s": 0.393403,
+        "total_s": 0.393484,
+        "bytes": 1654,
+        "bytes_per_s": 4203,
+        "tcp_phase_s": 0.143008,
+        "tls_phase_s": 0.089575,
+        "curl_exit": 0
+      }
+    ],
+    "render_health": [
+      {
+        "http": 200,
+        "dns_s": 0.019591,
+        "connect_s": 0.088284,
+        "tls_s": 0.167167,
+        "first_byte_s": 1.184412,
+        "total_s": 1.184489,
+        "bytes": 89,
+        "bytes_per_s": 75,
+        "tcp_phase_s": 0.068693,
+        "tls_phase_s": 0.078883,
+        "curl_exit": 0
+      },
+      {
+        "http": 200,
+        "dns_s": 0.007178,
+        "connect_s": 0.060547,
+        "tls_s": 0.135278,
+        "first_byte_s": 0.467967,
+        "total_s": 0.468024,
+        "bytes": 89,
+        "bytes_per_s": 190,
+        "tcp_phase_s": 0.053369,
+        "tls_phase_s": 0.074731,
+        "curl_exit": 0
+      }
+    ],
+    "nasa_source": [
+      {
+        "http": 200,
+        "dns_s": 0.038722,
+        "connect_s": 0.038989,
+        "tls_s": 0.091462,
+        "first_byte_s": 0.127249,
+        "total_s": 0.1273,
+        "bytes": 0,
+        "bytes_per_s": 0,
+        "tcp_phase_s": 0.000267,
+        "tls_phase_s": 0.052473,
+        "curl_exit": 0
+      },
+      {
+        "http": 200,
+        "dns_s": 0.010323,
+        "connect_s": 0.059067,
+        "tls_s": 0.104288,
+        "first_byte_s": 0.160229,
+        "total_s": 0.160296,
+        "bytes": 0,
+        "bytes_per_s": 0,
+        "tcp_phase_s": 0.048744,
+        "tls_phase_s": 0.045221,
+        "curl_exit": 0
+      }
+    ],
+    "cloudflare_synthetic_1MB": [
+      {
+        "http": 200,
+        "dns_s": 0.018182,
+        "connect_s": 0.07156,
+        "tls_s": 0.168308,
+        "first_byte_s": 0.289758,
+        "total_s": 0.621941,
+        "bytes": 1000000,
+        "bytes_per_s": 1607879,
+        "tcp_phase_s": 0.053378,
+        "tls_phase_s": 0.096748,
+        "curl_exit": 0
+      },
+      {
+        "http": 200,
+        "dns_s": 0.012575,
+        "connect_s": 0.069522,
+        "tls_s": 0.141806,
+        "first_byte_s": 0.245961,
+        "total_s": 0.585068,
+        "bytes": 1000000,
+        "bytes_per_s": 1709223,
+        "tcp_phase_s": 0.056947,
+        "tls_phase_s": 0.072284,
+        "curl_exit": 0
+      }
+    ]
+  }
+}

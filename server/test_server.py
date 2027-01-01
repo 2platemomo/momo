@@ -6,6 +6,46 @@ import main
 
 
 class BackendSecurityTests(unittest.TestCase):
+    def test_fragment_worker_setting_is_bounded(self):
+        from pydantic import ValidationError
+        self.assertEqual(main.DownloadRequestBody(url="https://example.org", concurrentFragments=16).concurrentFragments, 16)
+        for value in (0, 17):
+            with self.assertRaises(ValidationError):
+                main.DownloadRequestBody(url="https://example.org", concurrentFragments=value)
+
+    def test_single_file_extractor_exposes_and_caches_a_format(self):
+        data = {"id": "clip", "title": "Clip", "url": "https://example.org/clip.mp4", "ext": "mp4"}
+        normalized = main.normalize_single_format(data)
+        self.assertEqual(normalized["formats"][0]["url"], data["url"])
+        self.assertEqual(main.public_metadata(normalized)["json"]["formats"][0]["ext"], "mp4")
+        main._inspect_cache.clear()
+        try:
+            main._remember_inspect("direct", normalized, now=1)
+            self.assertIsNotNone(main._read_inspect_cache("direct", now=2))
+        finally:
+            main._inspect_cache.clear()
+
+    def test_large_metadata_cache_stays_within_byte_budget(self):
+        main._inspect_cache.clear()
+        sample = {"formats": [{"format_id": "18"}], "automatic_captions": {"en": "x" * 10_500_000}}
+        try:
+            main._remember_inspect("large", sample, now=1)
+            self.assertEqual(main.json.loads(main._read_inspect_cache("large", now=2)), sample)
+            self.assertLessEqual(sum(len(raw) for _, raw in main._inspect_cache.values()), main.INFO_CACHE_MAX_BYTES)
+        finally:
+            main._inspect_cache.clear()
+
+    def test_cache_evicts_old_entries_at_count_limit(self):
+        main._inspect_cache.clear()
+        sample = {"formats": [{"format_id": "18"}]}
+        try:
+            for index in range(main.INFO_CACHE_MAX + 1):
+                main._remember_inspect(str(index), sample, now=float(index))
+            self.assertIsNone(main._read_inspect_cache("0", now=60))
+            self.assertIsNotNone(main._read_inspect_cache(str(main.INFO_CACHE_MAX), now=60))
+        finally:
+            main._inspect_cache.clear()
+
     def test_blocks_unsafe_schemes_and_credentials(self):
         for bad in [
             "",
@@ -38,13 +78,28 @@ class BackendSecurityTests(unittest.TestCase):
 
     def test_sanitizes_containers_formats_and_subtitles(self):
         self.assertEqual(main.sanitize_container("video", "MP4"), "mp4")
-        self.assertEqual(main.sanitize_container("audio", "flac"), "flac")
-        with self.assertRaises(ValueError):
-            main.sanitize_container("video", "exe")
+        self.assertEqual(main.sanitize_container("audio", "mp3"), "mp3")
+        for fmt in ("flac", "wav", "m4a", "opus"):
+            with self.assertRaises(ValueError):
+                main.sanitize_container("audio", fmt)
+        self.assertEqual(main.sanitize_format_id("audio", "id:123"), "bestaudio")
+        for fmt in ("exe", "mkv", "webm"):
+            with self.assertRaises(ValueError):
+                main.sanitize_container("video", fmt)
         self.assertEqual(main.sanitize_format_id("video", "--exec id"), "best")
         self.assertEqual(main.sanitize_format_id("video", "height:1080"), "height:1080")
         self.assertEqual(main.sanitize_subtitle_lang("en,hi"), "en,hi")
         self.assertEqual(main.sanitize_subtitle_lang(";rm -rf /"), "en")
+
+    def test_webm_conversion_is_limited_to_selected_video(self):
+        webm = {"format_id": "v1", "ext": "webm", "vcodec": "vp8"}
+        mp4 = {"format_id": "v2", "ext": "mp4", "vcodec": "avc1"}
+        audio = {"format_id": "a1", "ext": "webm", "vcodec": "none"}
+        self.assertTrue(main._webm_needs_conversion({"formats": [webm, audio]}, "best"))
+        self.assertFalse(main._webm_needs_conversion({"formats": [webm, mp4, audio]}, "best"))
+        self.assertTrue(main._webm_needs_conversion({"formats": [webm, mp4]}, "id:v1"))
+        self.assertFalse(main._webm_needs_conversion({"formats": [webm, mp4]}, "id:v2"))
+        self.assertFalse(main._webm_needs_conversion({"formats": [{**webm, "has_drm": True}]}, "best"))
 
     def test_rejects_path_traversal_job_ids(self):
         for bad in ["../etc", "../../tmp", "not-a-uuid"]:

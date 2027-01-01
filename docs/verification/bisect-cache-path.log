@@ -1,0 +1,12 @@
+# bad: [c18c73af044ec6e858188749396ba97f39bf7fc5] fix(web): improve metadata caching and browser backend configuration
+# good: [81cd2cfb448b6b5c095074240cb4806060672eae] feat(v1.3.1): lock Android Test 2 handoff and sync web/desktop/backend parity + security hardening
+git bisect start 'c18c73a' '81cd2cf'
+# bad: [86d24d8765fb4a6e542b3acb893cfdddeee4abbb] fix(server): cache yt-dlp version off /health path to prevent 5s health-check restart loops
+git bisect bad 86d24d8765fb4a6e542b3acb893cfdddeee4abbb
+# good: [11e66e5804b4eda17fbb68c55c082ab53009e666] ci: add workflow_dispatch helper to attach mobile artifacts to releases
+git bisect good 11e66e5804b4eda17fbb68c55c082ab53009e666
+# bad: [ebbebacf67e7aa8a010060bbb42b3b8144cacc47] feat(server,web): add zero-leak VITE_DEFAULT_BACKEND_URL auto-connect, backend info cache, rate limiting, security headers, and Render blueprint
+git bisect bad ebbebacf67e7aa8a010060bbb42b3b8144cacc47
+# good: [9c459f228ab3cf847df524bd4fd03d276c9ab006] fix(web,desktop): preserve active fetch/download across Settings tab, stop fake web completions, auto-save backend files, verify desktop output
+git bisect good 9c459f228ab3cf847df524bd4fd03d276c9ab006
+# first 'bad' commit: [ebbebacf67e7aa8a010060bbb42b3b8144cacc47] feat(server,web): add zero-leak VITE_DEFAULT_BACKEND_URL auto-connect, backend info cache, rate limiting, security headers, and Render blueprint

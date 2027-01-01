@@ -1,0 +1,23 @@
+{
+  "result": "passed",
+  "bytes": 1320529,
+  "inspect_ms": 2054,
+  "queue_ms": 18,
+  "server_timings": {
+    "queueAckMs": 0,
+    "queueWaitMs": 0,
+    "metadataMs": 0,
+    "firstByteMs": 1664,
+    "sourceStartMs": 1657,
+    "measuredBytes": 3727671,
+    "sourceTransferMs": 662,
+    "sourceBytes": 4776247,
+    "processingMs": 927,
+    "totalMs": 3259
+  },
+  "observed_source_MBps": 5.631,
+  "local_delivery_ms": 13.74,
+  "local_delivery_MBps": 96.103,
+  "elapsed_ms": 5802,
+  "full_decode": true
+}

@@ -1,0 +1,10 @@
+{
+  "result": "passed",
+  "viewport": "mobile-emulated",
+  "bytes": 2408520,
+  "inspectedMs": 251,
+  "downloadMs": 266,
+  "effectiveMBps": 9.05,
+  "elapsedMs": 639,
+  "sha256": "b134d02b6cbe62b35372f91f8d27126598d6bf34d3428552594ad819be44aff0"
+}

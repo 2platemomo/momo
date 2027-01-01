@@ -28,6 +28,7 @@ export interface MomoProgressEvent {
   eta?: string | null;
   downloadedBytes?: number | null;
   totalBytes?: number | null;
+  timings?: { firstByteMs: number | null; processingMs: number | null; totalMs: number };
   outputPath?: string | null;
   error?: string | null;
 }
@@ -188,8 +189,9 @@ export function parseYtDlpJsonToMediaInfo(originalUrl: string, rawJson: string |
     });
   }
 
-  const heights = new Map<number, { size: number | null; fps: number | null; vcodec: string | null }>();
+  const heights = new Map<number, { size: number | null; approx: number | null; needsAudio: boolean; fps: number | null; vcodec: string | null }>();
   const audioFormats: FormatOption[] = [];
+  let hasVideo = false;
 
   for (const f of json.formats ?? []) {
     const rawVcodec = f.vcodec;
@@ -203,19 +205,18 @@ export function parseYtDlpJsonToMediaInfo(originalUrl: string, rawJson: string |
       hasHeight ||
       ((rawVcodec == null || rawVcodec === 'unknown') && (!rawAcodec || rawAcodec === 'none') && isVideoExt);
     const isAudioOnly = !isVideo && rawAcodec != null && rawAcodec !== 'none';
-    const filesize =
-      typeof f.filesize === 'number'
-        ? f.filesize
-        : typeof f.filesize_approx === 'number'
-        ? f.filesize_approx
-        : null;
+    if (isVideo) hasVideo = true;
+    const filesize = typeof f.filesize === 'number' && f.filesize > 0 ? f.filesize : null;
+    const approx = typeof f.filesize_approx === 'number' && f.filesize_approx > 0 ? f.filesize_approx : null;
 
     if (isVideo && hasHeight) {
       const h = Math.round(f.height!);
       const prev = heights.get(h);
-      if (!prev || (filesize ?? 0) > (prev.size ?? 0)) {
+      if (!prev || (filesize ?? approx ?? 0) > (prev.size ?? prev.approx ?? 0)) {
         heights.set(h, {
           size: filesize,
+          approx,
+          needsAudio: rawAcodec === 'none',
           fps: typeof f.fps === 'number' ? f.fps : null,
           vcodec: rawVcodec && rawVcodec !== 'none' ? rawVcodec : null,
         });
@@ -230,15 +231,23 @@ export function parseYtDlpJsonToMediaInfo(originalUrl: string, rawJson: string |
         kind: 'audio',
         abr,
         filesize,
+        filesizeApprox: approx,
         acodec: rawAcodec,
         note: f.format_note ?? null,
       });
     }
   }
 
+  audioFormats.sort((a, b) => (b.abr ?? 0) - (a.abr ?? 0));
+  const audioSize = audioFormats[0]?.filesize ?? audioFormats[0]?.filesizeApprox;
+  const videoSize = (meta: { size: number | null; approx: number | null; needsAudio: boolean }) => {
+    const size = meta.size ?? meta.approx;
+    if (meta.needsAudio) return { filesize: null, filesizeApprox: size && audioSize ? size + audioSize : null };
+    return { filesize: meta.size, filesizeApprox: meta.approx };
+  };
   const sortedHeights = Array.from(heights.entries()).sort((a, b) => b[0] - a[0]);
   const top = sortedHeights[0];
-  const videoFormats: FormatOption[] = [
+  const videoFormats: FormatOption[] = hasVideo || isPlaylist ? [
     {
       formatId: 'best',
       label: 'Best available',
@@ -246,7 +255,7 @@ export function parseYtDlpJsonToMediaInfo(originalUrl: string, rawJson: string |
       kind: 'video',
       height: top?.[0] ?? null,
       fps: top?.[1].fps ?? null,
-      filesize: top?.[1].size ?? null,
+      ...(top ? videoSize(top[1]) : {}),
       vcodec: top?.[1].vcodec ?? null,
       note: 'Highest quality + best audio',
     },
@@ -257,12 +266,11 @@ export function parseYtDlpJsonToMediaInfo(originalUrl: string, rawJson: string |
       kind: 'video',
       height: h,
       fps: meta.fps,
-      filesize: meta.size,
+      ...videoSize(meta),
       vcodec: meta.vcodec,
     })),
-  ];
+  ] : [];
 
-  audioFormats.sort((a, b) => (b.abr ?? 0) - (a.abr ?? 0));
   const cappedAudio = audioFormats.slice(0, 6);
   if (cappedAudio.length === 0) {
     cappedAudio.push({
@@ -441,6 +449,7 @@ export async function startBackendDownload(
     embedMetadata: request.embedMetadata,
     embedSubtitles: request.embedSubtitles,
     subtitleLang: sanitizeSubtitleLang(request.subtitleLang),
+    concurrentFragments: Math.min(16, Math.max(1, Math.round(settings.concurrentFragments || 4))),
   };
 
   const res = await fetch(`${apiCheck.url}/api/downloads`, {
@@ -466,6 +475,8 @@ export async function pollBackendDownload(
   eta?: string | null;
   downloadedBytes?: number | null;
   totalBytes?: number | null;
+  timings?: { firstByteMs: number | null; processingMs: number | null; totalMs: number;
+    sourceTransferMs?: number | null; sourceBytes?: number; measuredBytes?: number };
   error?: string | null;
   fileUrl?: string | null;
 }> {
@@ -486,6 +497,7 @@ export async function pollBackendDownload(
     eta?: string | null;
     downloadedBytes?: number | null;
     totalBytes?: number | null;
+    timings?: { firstByteMs: number | null; processingMs: number | null; totalMs: number };
     error?: string | null;
     fileReady?: boolean;
     downloadToken?: string | null;

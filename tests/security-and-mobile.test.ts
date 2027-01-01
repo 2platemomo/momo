@@ -47,7 +47,7 @@ describe('mobile security validators', () => {
   it('sanitizes containers, format IDs, subtitle langs, and filenames', () => {
     expect(sanitizeContainer('video', 'MP4')).toBe('mp4');
     expect(sanitizeContainer('video', 'exe')).toBe('mp4');
-    expect(sanitizeContainer('audio', 'FLAC')).toBe('flac');
+    expect(sanitizeContainer('audio', 'FLAC')).toBe('mp3');
     expect(sanitizeContainer('audio', 'sh')).toBe('mp3');
 
     expect(sanitizeFormatId('video', 'height:1080')).toBe('height:1080');
@@ -142,6 +142,6 @@ describe('web preview download guard', () => {
         embedSubtitles: false,
         subtitleLang: 'en',
       })
-    ).rejects.toThrow(/cannot save video files directly/i);
+    ).rejects.toThrow(/connect your HTTPS MOMO Backend API/i);
   });
 });

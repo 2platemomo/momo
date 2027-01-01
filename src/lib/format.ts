@@ -73,10 +73,14 @@ export function statusLabel(status: DownloadStatus): string {
   switch (status) {
     case 'queued':
       return 'Queued';
+    case 'fetching':
+      return 'Fetching';
     case 'downloading':
-      return 'Downloading';
+      return 'Transferring';
     case 'merging':
-      return 'Merging';
+      return 'Processing';
+    case 'validating':
+      return 'Validating';
     case 'handedOff':
       return 'Sent to browser';
     case 'completed':
@@ -89,5 +93,5 @@ export function statusLabel(status: DownloadStatus): string {
 }
 
 export function isActiveStatus(status: DownloadStatus): boolean {
-  return status === 'queued' || status === 'downloading' || status === 'merging';
+  return status === 'queued' || status === 'fetching' || status === 'downloading' || status === 'merging' || status === 'validating';
 }

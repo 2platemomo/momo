@@ -1,0 +1,15 @@
+{
+  "result": "passed",
+  "cold_ms": 1620,
+  "warm_ms": 3,
+  "video": {
+    "bytes": 134089,
+    "sha256": "bc4b07d8a9c04ee78ef21048c9105ada36cd9e7edf221918f0d36c3e8ec389a0",
+    "transfer_ms": 21
+  },
+  "audio": {
+    "bytes": 82591,
+    "sha256": "a45c208ce324cba63f6e9df5dbed5fbda63126f62c6b2d7820891ea62855705c",
+    "transfer_ms": 4
+  }
+}

@@ -1,4 +1,10 @@
 @import "tailwindcss";
+@import "@fontsource-variable/dm-sans/wght.css";
+@import "@fontsource/instrument-serif/latin-400.css";
+@import "@fontsource/instrument-serif/latin-400-italic.css";
+@import "@fontsource/jetbrains-mono/latin-400.css";
+@import "@fontsource/jetbrains-mono/latin-500.css";
+@import "@fontsource/jetbrains-mono/latin-600.css";
 
 /* ============================================================
    MOMO — Sumi-e Ink & Obsidian Universal Video Downloader
@@ -63,7 +69,7 @@
 
 :root {
   --font-display: "Instrument Serif", Georgia, Cambria, serif;
-  --font-sans: "DM Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-sans: "DM Sans Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --container-max: 1080px;
@@ -300,6 +306,9 @@
     padding-top: 4px;
     border-top: 1px solid var(--border);
   }
+  .nav-tabs-web {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
   .nav-tab {
     padding: 6px 4px;
     font-size: 12.5px;
@@ -311,6 +320,7 @@
   .nav-tab-index {
     display: none;
   }
+  .nav-tab { min-width: 0; }
 }
 
 /* Reusable Controls */
@@ -551,6 +561,84 @@
   gap: 20px;
 }
 
+.brand-emblem {
+  box-shadow: 0 2px 0 rgba(89, 20, 15, .35), 0 4px 8px rgba(55, 20, 15, .13);
+  transition: transform 180ms var(--ease-out), box-shadow 180ms var(--ease-out);
+}
+
+@media (hover: hover) {
+  .brand-group:hover .brand-emblem {
+    transform: perspective(160px) rotateY(-9deg) translateY(-1px);
+    box-shadow: 0 3px 0 rgba(89, 20, 15, .35), 0 6px 10px rgba(55, 20, 15, .16);
+  }
+}
+
+.mode-selector, .inspection-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.mode-selector button {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 12px;
+  color: var(--ink-secondary);
+  background: var(--surface);
+  font-size: 13px;
+  transition: background-color 160ms var(--ease-out), border-color 160ms var(--ease-out);
+}
+
+.mode-selector button[aria-pressed="true"] {
+  color: var(--ink);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.mode-selector span, .inspection-status {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.inspection-status {
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.catalog-art {
+  width: 44px;
+  height: 44px;
+  flex: 0 0 44px;
+  object-fit: cover;
+  border-radius: 5px;
+  background: var(--surface-sunk);
+}
+
+.catalog-art[hidden] { display: none; }
+
+.match-list {
+  max-height: 420px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.match-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+}
+
+.match-row + .match-row { border-top: 1px solid var(--border); }
+
+@media (max-width: 600px) {
+  .match-row { grid-template-columns: minmax(0, 1fr); }
+}
+
 @media (max-width: 720px) {
   .preview-grid {
     grid-template-columns: minmax(0, 1fr);
@@ -570,4 +658,137 @@
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* Website workspace */
+.workspace-hero {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  min-height: 142px;
+}
+.workspace-intro {
+  color: var(--ink-secondary);
+  font-size: 15px;
+  margin-top: 10px;
+}
+.workspace-status, .download-action, .activity-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.download-action { justify-content: flex-end; }
+.hero-art {
+  position: relative;
+  flex: 0 0 190px;
+  height: 126px;
+  perspective: 650px;
+  pointer-events: none;
+}
+.hero-art-tile {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  width: 118px;
+  height: 66px;
+  border: 1px solid var(--border-strong);
+  border-radius: 13px;
+  color: var(--accent);
+  background: linear-gradient(135deg, var(--surface), var(--surface-sunk));
+  box-shadow: 0 9px 19px rgba(38, 25, 19, .13), inset 0 1px 0 rgba(255,255,255,.35);
+  font: 10px var(--font-mono);
+  transition: transform 220ms var(--ease-out);
+}
+.hero-art-video { top: 8px; left: 7px; transform: rotate(-9deg) rotateY(12deg); }
+.hero-art-audio { top: 54px; right: 3px; transform: rotate(7deg) rotateY(-9deg); }
+.workspace-hero:hover .hero-art-video { transform: translateY(-3px) rotate(-11deg) rotateY(12deg); }
+.workspace-hero:hover .hero-art-audio { transform: translateY(2px) rotate(9deg) rotateY(-9deg); }
+.activity-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.activity-count { font: 32px var(--font-display); }
+.activity-item { justify-content: space-between; border-bottom: 1px solid var(--border); padding-block: 10px; }
+.activity-item:last-child { border-bottom: 0; }
+.queue-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.queue-summary > div {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding: 12px 15px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.queue-summary span { font-size: 12px; color: var(--ink-secondary); }
+.queue-summary strong { font: 15px var(--font-mono); color: var(--ink); overflow-wrap: anywhere; }
+.settings-advanced > summary {
+  cursor: pointer;
+  color: var(--ink-secondary);
+  font-size: 14px;
+  font-weight: 600;
+}
+.settings-advanced[open] > summary { margin-bottom: 14px; }
+.sidebar-caption { display: none; }
+
+@media (min-width: 961px) {
+  .app-shell-web { display: grid; grid-template-columns: 222px minmax(0, 1fr); align-items: start; }
+  .app-shell-web > .app-container { width: min(1180px, calc(100% - 72px)); }
+  .workspace-sidebar {
+    height: 100vh;
+    border-bottom: 0;
+    border-right: 1px solid var(--border);
+    background: var(--surface);
+    backdrop-filter: none;
+  }
+  .workspace-sidebar-inner {
+    display: flex;
+    flex-direction: column;
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+    align-items: stretch;
+    gap: 0;
+    height: 100%;
+    padding: 26px 16px 20px;
+  }
+  .workspace-sidebar .brand-group { padding: 0 8px 24px; border-bottom: 1px solid var(--border); }
+  .workspace-sidebar .brand-wordmark { font-size: 29px; }
+  .workspace-sidebar .nav-tabs {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 5px;
+    width: 100%;
+    padding-top: 22px;
+    border-top: 0;
+  }
+  .workspace-sidebar .nav-tab { justify-content: flex-start; gap: 12px; min-height: 42px; padding: 9px 12px; border-radius: 8px; }
+  .workspace-sidebar .nav-tab-index { display: inline-flex; color: var(--ink-muted); }
+  .workspace-sidebar .nav-tab[aria-current="page"] { background: var(--accent-soft); border-color: transparent; box-shadow: none; color: var(--ink); }
+  .workspace-sidebar .nav-tab[aria-current="page"] .nav-tab-index { color: var(--accent); }
+  .workspace-sidebar .nav-badge { margin-left: auto; }
+  .workspace-sidebar .top-actions { margin-top: auto; padding: 14px 8px 0; border-top: 1px solid var(--border); justify-content: space-between; }
+  .workspace-sidebar .sidebar-caption { display: inline; color: var(--ink-muted); font-size: 13px; }
+  .app-shell-web > main { min-width: 0; padding-top: 34px; }
+}
+@media (max-width: 960px) {
+  .workspace-sidebar .top-bar-inner { width: calc(100% - 32px); margin-inline: auto; }
+  .workspace-sidebar .nav-tabs { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); width: 100%; order: 3; padding-top: 5px; border-top: 1px solid var(--border); }
+  .workspace-sidebar .top-actions { order: 2; }
+  .workspace-sidebar .nav-tab { padding-inline: 4px; }
+}
+@media (max-width: 600px) {
+  .workspace-hero { min-height: 0; }
+  .hero-art { display: none; }
+  .workspace-sidebar .nav-tab { flex-direction: column; gap: 2px; font-size: 11px; white-space: normal; }
+  .workspace-sidebar .nav-tab-index { display: inline-flex; color: var(--ink-muted); }
+  .workspace-sidebar .nav-tab-index svg { width: 16px; height: 16px; }
+  .workspace-sidebar .nav-badge { position: absolute; right: 2px; top: 1px; }
+  .activity-summary { gap: 6px; }
+  .activity-summary > div { padding: 10px; }
+  .queue-summary { gap: 6px; }
+  .queue-summary > div { padding: 9px 7px; }
+  .queue-summary span { font-size: 11px; }
 }

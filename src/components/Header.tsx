@@ -1,4 +1,4 @@
-import { Moon, Sun } from 'lucide-react';
+import { Activity, Download, Library, Moon, Settings, Sun } from 'lucide-react';
 import type { AppView } from '../types';
 
 interface HeaderProps {
@@ -9,10 +9,11 @@ interface HeaderProps {
   onToggleTheme: () => void;
 }
 
-const NAV_ITEMS: { id: AppView; index: string; label: string }[] = [
-  { id: 'download', index: '01', label: 'Download' },
-  { id: 'library', index: '02', label: 'Library' },
-  { id: 'settings', index: '03', label: 'Settings' },
+const NAV_ITEMS: { id: AppView; index: string; label: string; icon: typeof Download }[] = [
+  { id: 'download', index: '01', label: 'Video / Audio', icon: Download },
+  { id: 'library', index: '02', label: 'Library', icon: Library },
+  { id: 'activity', index: '03', label: 'Activity', icon: Activity },
+  { id: 'settings', index: '04', label: 'Settings', icon: Settings },
 ];
 
 export function Header({
@@ -23,8 +24,8 @@ export function Header({
   onToggleTheme,
 }: HeaderProps) {
   return (
-    <header className="top-bar">
-      <div className="app-container top-bar-inner">
+    <header className={'top-bar workspace-sidebar'}>
+      <div className={'top-bar-inner workspace-sidebar-inner'}>
         <button
           type="button"
           className="brand-group"
@@ -32,6 +33,7 @@ export function Header({
           aria-label="MOMO home"
         >
           <img
+            className="brand-emblem"
             src="/momo-logo.png"
             alt=""
             width={32}
@@ -42,7 +44,7 @@ export function Header({
           <span className="brand-wordmark">momo</span>
         </button>
 
-        <nav className="nav-tabs" aria-label="Primary navigation">
+        <nav className={'nav-tabs nav-tabs-web'} aria-label="Primary navigation">
           {NAV_ITEMS.map((item) => {
             const isCurrent = activeView === item.id;
             return (
@@ -54,7 +56,7 @@ export function Header({
                 onClick={() => onNavigate(item.id)}
               >
                 <span className="nav-tab-index" aria-hidden="true">
-                  {item.index}
+                  <item.icon size={18} />
                 </span>
                 <span>{item.label}</span>
                 {item.id === 'download' && activeCount > 0 && (
@@ -68,6 +70,7 @@ export function Header({
         </nav>
 
         <div className="top-actions">
+          <span className="sidebar-caption">Appearance</span>
           <button
             type="button"
             className="btn-icon"
