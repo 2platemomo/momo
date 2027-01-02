@@ -89,7 +89,8 @@ class StreamAndQueueTests(unittest.IsolatedAsyncioTestCase):
         response = FixtureResponse(payload)
         try:
             with (patch.object(main, "API_KEY", ""),
-                  patch.object(main, "_open_public_media", return_value=response)):
+                  patch.object(main, "_open_public_media", return_value=response),
+                  patch.object(main.TransferMeter, "observe", return_value=None)):
                 result = await main.download_job_file(job_id, get_request())
                 received = b"".join([chunk async for chunk in result.body_iterator])
                 await result.background()

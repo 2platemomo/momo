@@ -1570,7 +1570,7 @@ async def _direct_stream_body(job: Job, response, prefix: bytes, total: int, rel
             job.measured_bytes = max(0, count - len(prefix))
             job.speed = format_rate(rate)
             job.progress = min(99.0, count * 100 / total)
-            if rate > 0:
+            if rate is not None and rate > 0:
                 job.eta = f"{max(0, round((total - count) / rate))}s"
             yield chunk
         if job.status == "cancelled":
