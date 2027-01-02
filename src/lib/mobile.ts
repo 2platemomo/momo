@@ -479,6 +479,8 @@ export async function pollBackendDownload(
     sourceTransferMs?: number | null; sourceBytes?: number; measuredBytes?: number };
   error?: string | null;
   fileUrl?: string | null;
+  streamReady?: boolean;
+  fileDelivered?: boolean;
 }> {
   const apiCheck = validateBackendApiUrl(settings.backendApiUrl ?? '');
   if (!apiCheck.ok) throw new Error(apiCheck.error);
@@ -500,15 +502,19 @@ export async function pollBackendDownload(
     timings?: { firstByteMs: number | null; processingMs: number | null; totalMs: number };
     error?: string | null;
     fileReady?: boolean;
+    streamReady?: boolean;
+    fileDelivered?: boolean;
     downloadToken?: string | null;
   };
-  const fileUrl = data.fileReady
-    ? `${apiCheck.url}/api/downloads/${encodeURIComponent(jobId)}/file${
+  const fileUrl = data.streamReady || data.fileReady
+    ? `${apiCheck.url}/api/downloads/${encodeURIComponent(jobId)}/${data.streamReady ? 'stream' : 'file'}${
         data.downloadToken ? `?token=${encodeURIComponent(data.downloadToken)}` : ''
       }`
     : null;
   return {
     ...data,
+    streamReady: data.streamReady,
+    fileDelivered: data.fileDelivered,
     fileUrl,
   };
 }

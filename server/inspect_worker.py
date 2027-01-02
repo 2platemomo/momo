@@ -65,6 +65,14 @@ class InspectionYDL(yt_dlp.YoutubeDL):
             response.read = read
         return response
 
+
+def _native_fallback(url, document):
+    result = extract_native(url, document=document)
+    if result is None and document is not None:
+        result = extract_native(url)
+    return result
+
+
 def inspect(url, playlist):
     start = time.monotonic()
     options = dict(quiet=True, no_warnings=True, skip_download=True, cachedir=False,
@@ -98,9 +106,20 @@ def inspect(url, playlist):
             info = extract_native(url, document=ydl.document)
             if info is None:
                 raise ValueError("No supported media format was found in the public player.") from None
-        if info and is_unresolved_generic(info):
+        generic_without_media = (
+            info
+            and not playlist
+            and str(info.get("extractor_key", "")).lower() in {"generic", "html5mediaembed"}
+            and not info.get("formats")
+            and not info.get("url")
+        )
+        if generic_without_media:
+            info = _native_fallback(url, ydl.document)
+            if info is None:
+                raise ValueError("No supported media format was found in the public player.")
+        elif info and is_unresolved_generic(info):
             # Do not present an HTML page as a downloadable video.
-            info = None if playlist else extract_native(url, document=ydl.document)
+            info = None if playlist else _native_fallback(url, ydl.document)
             if info is None:
                 raise ValueError("No supported media format was found in the public player.")
         if not info:

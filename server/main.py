@@ -37,7 +37,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
-from media_pipeline import validate_output
+from media_pipeline import detected_container, validate_output
 from network_guard import PublicHTTPHandler, PublicHTTPSHandler, resolve_public
 from diagnostics import classify_error
 from transfer_metrics import TransferMeter, format_rate
@@ -47,8 +47,9 @@ from request_limits import BodyLimitMiddleware
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 
 VIDEO_CONTAINERS = {"mp4"}
 AUDIO_CONTAINERS = {"mp3"}
@@ -362,7 +363,19 @@ class Job:
     url: str
     cache_key: str = ""
     request_key: str = ""
-    eporner_reinspect: bool = False
+    needs_reinspect: bool = False
+    stream_url: str | None = None
+    stream_headers: dict[str, str] = field(default_factory=dict)
+    stream_size: int | None = None
+    stream_ext: str | None = None
+    stream_title: str = "media"
+    stream_started: bool = False
+    stream_response: object | None = None
+    file_response: object | None = None
+    file_delivery_active: bool = False
+    file_delivered: bool = False
+    delivery_ranges: list[tuple[int, int]] = field(default_factory=list)
+    delivery_lock: threading.Lock = field(default_factory=threading.Lock)
     status: str = "queued"
     progress: float = 0.0
     speed: str | None = None
@@ -406,6 +419,81 @@ class DownloadRequestBody(BaseModel):
     concurrentFragments: int = Field(default=4, ge=1, le=16)
 
 
+def _direct_stream_candidate(
+    info: dict[str, object], body: DownloadRequestBody, container: str, format_id: str
+) -> tuple[str, dict[str, str], int | None] | None:
+    """Return only a single progressive source that needs no server-side processing."""
+    if (body.embedMetadata or body.embedThumbnail or body.embedSubtitles or info.get("is_live")
+            or info.get("has_drm") or info.get("_type", "video") != "video"):
+        return None
+    formats = info.get("formats")
+    if not isinstance(formats, list):
+        return None
+    candidates = []
+    for fmt in formats:
+        if not isinstance(fmt, dict) or fmt.get("has_drm") or fmt.get("fragments"):
+            continue
+        if str(fmt.get("ext", "")).lower() != container:
+            continue
+        raw_url = fmt.get("url")
+        if not isinstance(raw_url, str) or urllib.parse.urlsplit(raw_url).scheme.lower() not in {"http", "https"}:
+            continue
+        if str(fmt.get("protocol", "")).lower() not in {"", "http", "https"}:
+            continue
+        if body.kind == "video" and (fmt.get("vcodec") == "none" or fmt.get("acodec") == "none"):
+            continue
+        if body.kind == "audio" and fmt.get("acodec") == "none":
+            continue
+        try:
+            safe_url = validate_safe_url(raw_url, check_dns=False)
+        except ValueError:
+            continue
+        merged_headers: dict[str, str] = {}
+        safe_header_names = {"user-agent", "referer", "accept", "accept-language"}
+        invalid_headers = False
+        for source in (info.get("http_headers") or {}, fmt.get("http_headers") or {}):
+            if not isinstance(source, dict):
+                continue
+            for key, value in source.items():
+                lowered = str(key).lower()
+                if lowered in {"authorization", "cookie", "proxy-authorization"}:
+                    invalid_headers = True
+                    break
+                if lowered in safe_header_names and isinstance(value, str) and "\r" not in value and "\n" not in value:
+                    if lowered == "referer":
+                        try:
+                            validate_safe_url(value, check_dns=False)
+                        except ValueError:
+                            invalid_headers = True
+                            break
+                    merged_headers[str(key)] = value[:2048]
+            if invalid_headers:
+                break
+        if invalid_headers:
+            continue
+        size = fmt.get("filesize")
+        size = size if isinstance(size, int) and not isinstance(size, bool) and size > 0 else None
+        if size is not None and size > MAX_JOB_BYTES:
+            continue
+        candidates.append((fmt, safe_url, merged_headers, size))
+
+    if not candidates:
+        return None
+    if format_id.startswith("id:"):
+        selected = next((item for item in candidates if str(item[0].get("format_id", "")) == format_id[3:]), None)
+        if selected is None:
+            return None
+    elif format_id.startswith("height:"):
+        limit = int(format_id.split(":", 1)[1])
+        bounded = [item for item in candidates if isinstance(item[0].get("height"), int) and item[0]["height"] <= limit]
+        if not bounded:
+            return None
+        selected = max(bounded, key=lambda item: (int(item[0].get("height") or 0), float(item[0].get("tbr") or 0)))
+    else:
+        selected = max(candidates, key=lambda item: (int(item[0].get("height") or 0), float(item[0].get("tbr") or 0), item[3] or 0))
+    return selected[1], selected[2], selected[3]
+
+
 app = FastAPI(title="MOMO Backend API", version="2.0.0")
 app.include_router(guardian_router)
 app.add_middleware(BodyLimitMiddleware)
@@ -433,9 +521,9 @@ async def response_security_headers(request: Request, call_next):
 jobs: dict[str, Job] = {}
 semaphore = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
 _inspect_cache: dict[str, tuple[float, bytes]] = {}
-# Store only session-bound inspection timestamps when Eporner metadata cannot
-# safely enter the normal cache. No URLs, cookies or headers are retained here.
-_eporner_inspected: dict[str, float] = {}
+# Store only session-bound inspection timestamps when playable metadata contains
+# credentials and therefore cannot safely enter the normal cache.
+_uncached_inspections: dict[str, float] = {}
 _pending_inspections: dict[str, asyncio.Task[dict[str, object]]] = {}
 _inspection_waiters: dict[str, int] = {}
 _rate_buckets: dict[str, deque[float]] = {}
@@ -589,34 +677,27 @@ def _has_fresh_inspection(key: str) -> bool:
     return bool(hit and time.monotonic() - hit[0] <= INFO_CACHE_TTL_SECONDS)
 
 
-def _is_eporner_url(url: str) -> bool:
-    return (urllib.parse.urlsplit(url).hostname or "").lower() in {"eporner.com", "www.eporner.com"}
-
-
-def _remember_eporner_inspection(key: str, url: str, data: dict[str, object]) -> None:
-    if (len(key) != 64 or not _is_eporner_url(url) or
-            str(data.get("extractor_key", "")).lower() != "eporner" or
-            data.get("_type", "video") != "video" or data.get("is_live") or
-            data.get("has_drm") or not data.get("formats")):
+def _remember_uncached_inspection(key: str, data: dict[str, object]) -> None:
+    formats = data.get("formats")
+    if (len(key) != 64 or data.get("_type", "video") != "video" or data.get("is_live")
+            or data.get("has_drm") or not isinstance(formats, list) or not formats):
         return
     now = time.monotonic()
-    for old_key, at in list(_eporner_inspected.items()):
+    for old_key, at in list(_uncached_inspections.items()):
         if now - at > INFO_CACHE_TTL_SECONDS:
-            _eporner_inspected.pop(old_key, None)
-    if key not in _eporner_inspected and len(_eporner_inspected) >= INFO_CACHE_MAX:
-        oldest = min(_eporner_inspected, key=_eporner_inspected.get)
-        _eporner_inspected.pop(oldest, None)
-    _eporner_inspected[key] = now
+            _uncached_inspections.pop(old_key, None)
+    if key not in _uncached_inspections and len(_uncached_inspections) >= INFO_CACHE_MAX:
+        oldest = min(_uncached_inspections, key=_uncached_inspections.get)
+        _uncached_inspections.pop(oldest, None)
+    _uncached_inspections[key] = now
 
 
-def _has_eporner_inspection(key: str, url: str) -> bool:
-    if not _is_eporner_url(url):
-        return False
-    at = _eporner_inspected.get(key)
+def _has_recent_uncached_inspection(key: str) -> bool:
+    at = _uncached_inspections.get(key)
     if at is None:
         return False
     if time.monotonic() - at > INFO_CACHE_TTL_SECONDS:
-        _eporner_inspected.pop(key, None)
+        _uncached_inspections.pop(key, None)
         return False
     return True
 
@@ -638,7 +719,8 @@ def _write_private_temp_info(work_dir: Path, raw_json: str) -> Path | None:
 
 def cleanup_expired_jobs() -> None:
     now = time.time()
-    expired = [jid for jid, j in jobs.items() if j.status in ("completed", "failed", "cancelled") and now - j.created_at > JOB_TTL_SECONDS]
+    expired = [jid for jid, j in jobs.items() if j.status in ("completed", "failed", "cancelled")
+               and not j.file_delivery_active and j.stream_response is None and now - j.created_at > JOB_TTL_SECONDS]
     for jid in expired:
         jobs.pop(jid, None)
         try:
@@ -691,6 +773,12 @@ async def _storage_janitor():
             continue
         active = [job for job in jobs.values() if job.status in {"downloading", "merging", "validating", "fetching"}]
         for job in sorted(active, key=lambda item: sizes.get(item.id, 0), reverse=True):
+            if job.stream_url and not job.stream_started and time.monotonic() - job.started_at > 300:
+                job.status = "failed"
+                job.error = "Browser stream was not started in time. Retry the download."
+                job.finished_at = time.monotonic()
+                guardian.record("download", "failed", (job.finished_at - job.started_at) * 1000)
+                continue
             size = sizes.get(job.id, 0)
             if size > MAX_JOB_BYTES or total > MAX_TOTAL_BYTES or free < MIN_FREE_BYTES:
                 job.status = "cancelled"
@@ -990,7 +1078,7 @@ async def _inspect_media(body: InspectRequest, request: Request) -> dict[str, ob
     # populate the session's full metadata before offering a download.
     data = await _inspect_until_disconnect(request, safe_url, cache_key)
     if not _has_fresh_inspection(cache_key):
-        _remember_eporner_inspection(cache_key, safe_url, data)
+        _remember_uncached_inspection(cache_key, data)
     request.state.timing = _timings.pop(cache_key, "shared")
     return public_metadata(data)
 
@@ -1198,7 +1286,7 @@ async def _run_job_inner(job: Job, req: DownloadRequestBody, container: str, for
         if job.status == "cancelled":
             return
         job.queue_wait_ms = (time.monotonic() - job.started_at) * 1000
-        job.status = "fetching" if not req.session or job.eporner_reinspect else "queued"
+        job.status = "fetching" if not req.session or job.needs_reinspect else "queued"
         work_dir = safe_job_dir(job.id)
         def prepare_directory():
             work_dir.mkdir(parents=True, exist_ok=True)
@@ -1210,13 +1298,14 @@ async def _run_job_inner(job: Job, req: DownloadRequestBody, container: str, for
         if not yt_dlp:
             job.status = "failed"
             job.error = "yt-dlp is not installed on this server."
+            await asyncio.to_thread(shutil.rmtree, work_dir, ignore_errors=True)
             return
 
         metadata_started = time.monotonic()
         cached_raw = _read_inspect_cache(job.cache_key)
         used_cached = cached_raw is not None
         if cached_raw is None:
-            if req.session and not job.eporner_reinspect:
+            if req.session and not job.needs_reinspect:
                 job.status = "failed"
                 job.error = "Inspection expired. Inspect again to refresh the source link."
                 shutil.rmtree(work_dir, ignore_errors=True)
@@ -1309,13 +1398,12 @@ async def create_download(
         duplicate = _active_duplicate(request_key)
         if duplicate:
             return {"id": duplicate.id}
-        # Eporner may return metadata that cannot enter the shared cache.
-        # Only a recent, session-bound inspection permits its bounded retry.
+        # Credential-bearing metadata is not retained. A recent session-bound
+        # inspection permits one bounded fresh extraction when the job starts.
         fresh = _has_fresh_inspection(cache_key)
-        eporner_reinspect = bool(body.session and not fresh
-                                and _has_eporner_inspection(cache_key, safe_url))
+        needs_reinspect = bool(body.session and not fresh and _has_recent_uncached_inspection(cache_key))
         if not fresh:
-            if body.session and not eporner_reinspect:
+            if body.session and not needs_reinspect:
                 raise HTTPException(409, "Inspection expired. Inspect again to refresh the source link.")
             if not body.session:
                 await _validate_with_dns(safe_url)
@@ -1326,18 +1414,35 @@ async def create_download(
     duplicate = _active_duplicate(request_key)
     if duplicate:
         return {"id": duplicate.id}
-    try:
-        if shutil.disk_usage(WORK_ROOT).free < MIN_FREE_BYTES:
-            raise HTTPException(503, "Temporary storage is low. Retry later.")
-    except OSError:
-        raise HTTPException(503, "Temporary storage is unavailable.") from None
+    direct_source = None
+    if fresh:
+        try:
+            cached_raw = _read_inspect_cache(cache_key)
+            if cached_raw:
+                direct_source = _direct_stream_candidate(json.loads(cached_raw), body, container, format_id)
+        except (ValueError, TypeError, json.JSONDecodeError):
+            direct_source = None
+    if direct_source is None:
+        try:
+            if shutil.disk_usage(WORK_ROOT).free < MIN_FREE_BYTES:
+                raise HTTPException(503, "Temporary storage is low. Retry later.")
+        except OSError:
+            raise HTTPException(503, "Temporary storage is unavailable.") from None
     if sum(j.status in {"queued","fetching","downloading","merging","validating"} for j in jobs.values()) >= MAX_CONCURRENT_JOBS * 3:
         raise HTTPException(503, "Download queue full. Retry shortly.")
     job_id = str(uuid.uuid4())
     job = Job(id=job_id, url=safe_url, cache_key=cache_key, request_key=request_key,
-              eporner_reinspect=eporner_reinspect)
+              needs_reinspect=needs_reinspect)
+    if direct_source is not None:
+        job.stream_url, job.stream_headers, job.stream_size = direct_source
+        job.stream_ext = container
+        job.stream_title = body.title
+        job.status = "downloading"
+        job.total_bytes = direct_source[2]
+        job.download_started_at = time.monotonic()
     jobs[job_id] = job
-    asyncio.create_task(_run_job(job, body, container, format_id, subtitle_lang))
+    if direct_source is None:
+        asyncio.create_task(_run_job(job, body, container, format_id, subtitle_lang))
     job.queue_ack_ms = (time.monotonic() - started) * 1000
     return {"id": job_id}
 
@@ -1348,6 +1453,7 @@ def get_download_status(job_id: str, _: None = Depends(verify_auth)) -> dict[str
         raise HTTPException(status_code=404, detail="Job not found.")
     job = jobs[job_id]
     file_ready = bool(job.status == "completed" and job.file_path and job.file_path.is_file())
+    stream_ready = bool(job.stream_url and job.status == "downloading")
     return {
         "id": job.id,
         "status": job.status,
@@ -1370,16 +1476,140 @@ def get_download_status(job_id: str, _: None = Depends(verify_auth)) -> dict[str
         },
         "error": job.error,
         "fileReady": file_ready,
-        "downloadToken": create_file_token(job.id) if (file_ready and API_KEY) else None,
+        "streamReady": stream_ready,
+        "fileDelivered": job.file_delivered,
+        "downloadToken": create_file_token(job.id) if ((file_ready or stream_ready) and API_KEY) else None,
     }
 
 
+def _open_public_media(url: str, headers: dict[str, str]):
+    safe_url = validate_safe_url(url)
+    request_headers = {"Accept-Encoding": "identity", **headers}
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), PublicHTTPHandler(), PublicHTTPSHandler(), _SafeRedirectHandler()
+    )
+    return opener.open(urllib.request.Request(safe_url, headers=request_headers), timeout=20)
+
+
+def _download_disposition(title: str, extension: str) -> str:
+    stem = re.sub(r"[\x00-\x1f\x7f/\\:*?\"<>|]+", "_", title).strip(" .")[:180] or "media"
+    filename = f"{stem}.{extension}"
+    fallback = filename.encode("ascii", errors="ignore").decode("ascii").replace('"', "_") or f"media.{extension}"
+    encoded = urllib.parse.quote(filename, safe="")
+    return f'attachment; filename="{fallback}"; filename*=UTF-8\'\'{encoded}'
+
+
+def _record_delivered_range(job: Job, start: int, end: int, total: int) -> None:
+    ranges = sorted([*job.delivery_ranges, (start, end)])
+    merged: list[tuple[int, int]] = []
+    for left, right in ranges:
+        if merged and left <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], right))
+        else:
+            merged.append((left, right))
+    job.delivery_ranges = merged
+    if merged and merged[0][0] == 0 and merged[0][1] >= total - 1 and job.status == "completed":
+        try:
+            work_dir = safe_job_dir(job.id)
+        except ValueError:
+            return
+        job.file_path = None
+        job.file_delivered = True
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+async def _stored_file_body(job: Job, handle, start: int, end: int, total: int):
+    remaining = end - start + 1
+    sent = 0
+    delivered = False
+    try:
+        while sent < remaining:
+            chunk = await asyncio.to_thread(handle.read, min(256 * 1024, remaining - sent))
+            if not chunk:
+                raise ValueError("The stored file ended before its declared size.")
+            sent += len(chunk)
+            yield chunk
+        delivered = True
+    finally:
+        await asyncio.to_thread(handle.close)
+        job.file_response = None
+        if delivered:
+            _record_delivered_range(job, start, end, total)
+        with job.delivery_lock:
+            job.file_delivery_active = False
+
+
+async def _direct_stream_body(job: Job, response, prefix: bytes, total: int, release_slot):
+    count = len(prefix)
+    meter = TransferMeter()
+    succeeded = False
+    try:
+        if job.status == "cancelled":
+            return
+        if prefix:
+            now = time.monotonic()
+            job.first_byte_at = now
+            job.downloaded_bytes = count
+            job.source_bytes = count
+            job.last_byte_at = now
+            job.progress = min(99.0, count * 100 / total)
+            meter.observe(count, now)
+            yield prefix
+        while job.status != "cancelled":
+            chunk = await asyncio.to_thread(response.read, 256 * 1024)
+            if not chunk:
+                break
+            if count + len(chunk) > total or count + len(chunk) > MAX_JOB_BYTES:
+                raise ValueError("Source exceeded its verified file size.")
+            count += len(chunk)
+            now = time.monotonic()
+            rate = meter.observe(count, now)
+            job.last_byte_at = now
+            job.downloaded_bytes = count
+            job.source_bytes = count
+            job.measured_bytes = max(0, count - len(prefix))
+            job.speed = format_rate(rate)
+            job.progress = min(99.0, count * 100 / total)
+            if rate > 0:
+                job.eta = f"{max(0, round((total - count) / rate))}s"
+            yield chunk
+        if job.status == "cancelled":
+            return
+        if count != total:
+            raise ValueError("Transfer ended before the verified file size was received.")
+        job.status = "completed"
+        job.progress = 100.0
+        job.downloaded_bytes = total
+        job.total_bytes = total
+        job.file_delivered = True
+        job.speed = job.eta = None
+        succeeded = True
+    except Exception as exc:
+        if job.status != "cancelled":
+            job.status = "failed"
+            job.error = str(exc)[:256]
+            job.speed = job.eta = None
+        raise
+    finally:
+        await asyncio.to_thread(response.close)
+        release_slot()
+        job.stream_response = None
+        if job.status not in {"completed", "cancelled", "failed"}:
+            job.status = "failed"
+            job.error = "Transfer ended before completion."
+        job.finished_at = time.monotonic()
+        outcome = "success" if succeeded else "cancelled" if job.status == "cancelled" else _guardian_failure(job.error or "Transfer interrupted.")
+        guardian.record("download", outcome, (job.finished_at - job.started_at) * 1000)
+
+
+@app.get("/api/downloads/{job_id}/stream")
 @app.get("/api/downloads/{job_id}/file")
-def download_job_file(
+async def download_job_file(
     job_id: str,
+    request: Request,
     token: str | None = Query(default=None),
     authorization: str | None = Header(default=None),
-) -> FileResponse:
+) -> Response:
     if API_KEY:
         bearer_ok = bool(
             authorization
@@ -1391,17 +1621,140 @@ def download_job_file(
     if not JOB_ID_RE.match(job_id) or job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found.")
     job = jobs[job_id]
+    if job.stream_url:
+        if job.status != "downloading":
+            raise HTTPException(status_code=404, detail="Stream is not available.")
+        if request.headers.get("range"):
+            raise HTTPException(status_code=416, detail="Range requests are not available for this stream.")
+        if job.stream_started:
+            raise HTTPException(status_code=409, detail="The stream has already started.")
+        job.stream_started = True
+        upstream = None
+        acquired = False
+        slot_released = False
+        def release_slot():
+            nonlocal slot_released
+            if acquired and not slot_released:
+                slot_released = True
+                semaphore.release()
+        def finalize_stream():
+            release_slot()
+            if job.status == "downloading":
+                job.status = "failed"
+                job.error = "Browser transfer ended before completion."
+                job.finished_at = time.monotonic()
+                guardian.record("download", _guardian_failure(job.error), (job.finished_at - job.started_at) * 1000)
+        try:
+            await asyncio.wait_for(semaphore.acquire(), timeout=5)
+            acquired = True
+            upstream = await asyncio.to_thread(_open_public_media, job.stream_url, job.stream_headers)
+            if upstream.status != 200:
+                raise ValueError("The source did not return a complete media response.")
+            if upstream.headers.get("Content-Encoding", "identity").lower() != "identity":
+                raise ValueError("The source returned an encoded media response.")
+            length = int(upstream.headers.get("Content-Length", "0"))
+            media_type = upstream.headers.get_content_type().lower()
+            expected_type = "audio/mpeg" if job.stream_ext == "mp3" else "video/mp4"
+            if length <= 0 or length > MAX_JOB_BYTES or (job.stream_size is not None and length != job.stream_size):
+                raise ValueError("The source returned an invalid file size.")
+            if media_type not in {expected_type, "application/octet-stream"}:
+                raise ValueError("The source did not return the requested media type.")
+            prefix = await asyncio.to_thread(upstream.read, min(4096, length))
+            if detected_container(prefix) != job.stream_ext:
+                raise ValueError("The source did not return the requested media format.")
+            if job.stream_size is None:
+                job.stream_size = length
+            job.total_bytes = length
+            job.stream_response = upstream
+            suffix = job.stream_ext or "mp4"
+            headers = {
+                "Content-Length": str(length),
+                "Content-Disposition": _download_disposition(job.stream_title, suffix),
+                "Cache-Control": "no-store",
+                "Accept-Ranges": "none",
+                "X-Content-Type-Options": "nosniff",
+            }
+            return StreamingResponse(
+                _direct_stream_body(job, upstream, prefix, length, release_slot), media_type=media_type, headers=headers,
+                background=BackgroundTask(finalize_stream),
+            )
+        except (OSError, ValueError, TypeError, asyncio.TimeoutError) as exc:
+            release_slot()
+            if upstream is not None:
+                await asyncio.to_thread(upstream.close)
+            job.status = "failed"
+            job.error = str(exc)[:256]
+            job.finished_at = time.monotonic()
+            guardian.record("download", _guardian_failure(job.error), (job.finished_at - job.started_at) * 1000)
+            raise HTTPException(status_code=502, detail="The source stream could not be verified.") from None
     if job.status != "completed" or not job.file_path or not job.file_path.is_file():
         raise HTTPException(status_code=404, detail="File not ready.")
     work_dir = safe_job_dir(job_id)
     resolved = job.file_path.resolve()
     if not resolved.is_relative_to(work_dir):
         raise HTTPException(status_code=403, detail="Invalid file path.")
-    return FileResponse(path=resolved, filename=resolved.name, media_type={
+    with job.delivery_lock:
+        if job.file_delivery_active:
+            raise HTTPException(status_code=409, detail="The file is already being delivered.")
+        job.file_delivery_active = True
+    total = resolved.stat().st_size
+    if total <= 0 or total > MAX_JOB_BYTES:
+        with job.delivery_lock:
+            job.file_delivery_active = False
+        raise HTTPException(status_code=404 if total <= 0 else 413,
+                            detail="File is empty." if total <= 0 else "File exceeds the configured job size limit.")
+    start, end, status_code = 0, total - 1, 200
+    range_header = request.headers.get("range")
+    if range_header:
+        match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header.strip()) if len(range_header) <= 128 else None
+        if not match or not any(match.groups()):
+            with job.delivery_lock:
+                job.file_delivery_active = False
+            raise HTTPException(status_code=416, detail="Invalid byte range.", headers={"Content-Range": f"bytes */{total}"})
+        left, right = match.groups()
+        if not left:
+            suffix = int(right)
+            start = max(0, total - suffix) if suffix > 0 else total
+            end = total - 1
+        else:
+            start = int(left)
+            end = min(int(right), total - 1) if right else total - 1
+        if start >= total or end < start:
+            with job.delivery_lock:
+                job.file_delivery_active = False
+            raise HTTPException(status_code=416, detail="Byte range is not satisfiable.", headers={"Content-Range": f"bytes */{total}"})
+        status_code = 206
+    try:
+        handle = await asyncio.to_thread(resolved.open, "rb")
+        await asyncio.to_thread(handle.seek, start)
+    except OSError:
+        with job.delivery_lock:
+            job.file_delivery_active = False
+        raise HTTPException(status_code=404, detail="File is no longer available.") from None
+    job.file_response = handle
+    media_type = {
         ".mp4":"video/mp4", ".webm":"video/webm", ".mkv":"video/x-matroska",
         ".mp3":"audio/mpeg", ".m4a":"audio/mp4", ".opus":"audio/ogg",
         ".wav":"audio/wav", ".flac":"audio/flac"
-    }.get(resolved.suffix.lower(), "application/octet-stream"))
+    }.get(resolved.suffix.lower(), "application/octet-stream")
+    headers = {
+        "Content-Length": str(end - start + 1),
+        "Content-Disposition": _download_disposition(resolved.stem, resolved.suffix.lstrip(".").lower()),
+        "Cache-Control": "no-store",
+        "Accept-Ranges": "bytes",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if status_code == 206:
+        headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+    def finalize_file_delivery():
+        if job.file_response is handle:
+            handle.close()
+            job.file_response = None
+        with job.delivery_lock:
+            job.file_delivery_active = False
+    return StreamingResponse(_stored_file_body(job, handle, start, end, total), media_type=media_type,
+                             status_code=status_code, headers=headers,
+                             background=BackgroundTask(finalize_file_delivery))
 
 
 @app.delete("/api/downloads/{job_id}")
@@ -1412,6 +1765,10 @@ async def cancel_download(job_id: str, _: None = Depends(verify_auth)) -> dict[s
     job.status = "cancelled"
     if job.proc:
         _terminate_process(job.proc)
+    if job.stream_response is not None:
+        await asyncio.to_thread(job.stream_response.close)
+    if job.file_response is not None:
+        await asyncio.to_thread(job.file_response.close)
     try:
         await asyncio.to_thread(shutil.rmtree, safe_job_dir(job_id), ignore_errors=True)
     except ValueError:

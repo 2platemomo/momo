@@ -628,17 +628,20 @@ function trackBackendDownload(jobId: string, safeRequest: DownloadRequest, bound
           stopPolling(jobId);
           return;
         }
-        if (state.status === 'completed' && !state.fileUrl) {
+        if (state.status === 'completed' && !state.fileUrl && cur.status !== 'handedOff') {
           throw new Error('The backend completed the job without a downloadable file. Please retry.');
         }
-        const browserHandoff = state.status === 'completed' && Boolean(state.fileUrl) &&
-          !isTauriRuntime() && !isCapacitorNative();
+        const browserHandoff = Boolean(state.fileUrl) && (state.streamReady || state.status === 'completed') &&
+          cur.status !== 'handedOff' && !isTauriRuntime() && !isCapacitorNative();
         if (browserHandoff && !triggerBrowserFileDownload(state.fileUrl!, cur.title, cur.container)) {
           throw new Error('The browser could not open the download URL.');
         }
+        const browserPending = !isTauriRuntime() && !isCapacitorNative() && cur.status === 'handedOff' &&
+          state.status === 'completed' && !state.fileDelivered;
         const updated: DownloadTask = {
           ...cur,
-          status: browserHandoff ? 'handedOff' : state.status,
+          status: browserHandoff || browserPending || (cur.status === 'handedOff' && state.status === 'downloading')
+            ? 'handedOff' : state.status,
           progress: state.progress,
           speed: state.speed ?? null,
           eta: state.eta ?? null,
@@ -647,10 +650,12 @@ function trackBackendDownload(jobId: string, safeRequest: DownloadRequest, bound
           timings: state.timings,
           outputPath: state.fileUrl ?? cur.outputPath,
           error: state.error ?? null,
-          completedAt: !browserHandoff && state.status === 'completed' ? new Date().toISOString() : null,
+          completedAt: !browserHandoff && !browserPending && state.status === 'completed' &&
+            (state.fileDelivered || isTauriRuntime() || isCapacitorNative()) ? new Date().toISOString() : null,
         };
         emitTask(updated);
-        if (state.status === 'completed' || state.status === 'failed' || state.status === 'cancelled') {
+        if ((state.status === 'completed' && (state.fileDelivered || isTauriRuntime() || isCapacitorNative())) ||
+            state.status === 'failed' || state.status === 'cancelled') {
           stopPolling(jobId);
           backendJobSettings.delete(jobId);
           return;
