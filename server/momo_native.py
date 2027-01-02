@@ -68,13 +68,24 @@ def candidates(html, page):
     found = []
     restricted = False
 
-    def add(raw, mime, title):
-        if not isinstance(raw, str) or not isinstance(mime, str) or len(found) >= 3:
+    def add(raw, mime, title, *, allow_untagged=False):
+        if not isinstance(raw, str) or not raw.strip() or len(found) >= 3:
             return
         url = urljoin(page, raw.strip())
-        mime = mime.lower().split(";")[0].strip()
-        if valid_url(url) and mime in MIMES and all(x[0] != url for x in found):
-            found.append((url, MIMES[mime], str(title or "")[:200]))
+        media_type = mime.lower().split(";")[0].strip() if isinstance(mime, str) else ""
+        ext = MIMES.get(media_type)
+        if not ext and allow_untagged and not media_type:
+            path_ext = urlsplit(url).path.rsplit("/", 1)[-1].rsplit(".", 1)
+            if len(path_ext) == 2 and path_ext[1].lower() in EXTS:
+                ext = path_ext[1].lower()
+            else:
+                # Some Open Graph publishers expose an opaque media URL and
+                # omit its MIME type. The bounded Range probe below must then
+                # prove the response is a supported video container.
+                ext = None
+        if valid_url(url) and (ext in EXTS or ext is None and allow_untagged and not media_type):
+            if all(x[0] != url for x in found):
+                found.append((url, ext, str(title or "")[:200]))
 
     def walk(node, depth=0):
         nonlocal restricted
@@ -109,8 +120,11 @@ def candidates(html, page):
     if restricted:
         return []
     meta = parser.meta
-    add(meta.get("og:video:secure_url") or meta.get("og:video:url") or meta.get("og:video"),
-        meta.get("og:video:type"), meta.get("og:title"))
+    explicit_url = meta.get("og:video:secure_url") or meta.get("og:video:url")
+    if explicit_url:
+        add(explicit_url, meta.get("og:video:type"), meta.get("og:title"), allow_untagged=True)
+    else:
+        add(meta.get("og:video"), meta.get("og:video:type"), meta.get("og:title"))
     return found
 
 
@@ -158,7 +172,7 @@ def extract_native(page, *, opener=None, document=None):
                         continue
                     prefix = response.read(4096)
                     actual = detected_container(prefix)
-                    if actual != ext or (ext in ("mp4", "mkv", "webm") and
+                    if actual not in EXTS or (ext is not None and actual != ext) or (actual in ("mp4", "mkv", "webm") and
                                          any(marker in prefix for marker in (b"pssh", b"encv", b"enca", b"sinf"))):
                         continue
                     length = response.headers.get("Content-Range", "").rsplit("/", 1)[-1]
@@ -168,7 +182,7 @@ def extract_native(page, *, opener=None, document=None):
                             length = ""
                     media_url = response.geturl()
                 import hashlib
-                fmt = {"format_id": ext, "url": media_url, "ext": ext, "protocol": urlsplit(media_url).scheme,
+                fmt = {"format_id": actual, "url": media_url, "ext": actual, "protocol": urlsplit(media_url).scheme,
                        "http_headers": headers, "vcodec": "unknown", "acodec": "unknown"}
                 if length.isdigit():
                     fmt["filesize"] = int(length)

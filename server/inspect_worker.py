@@ -16,6 +16,7 @@ from network_guard import install_network_guard, restrict_yt_dlp
 from media_pipeline import normalize_generic_formats
 from momo_native import PAGE_LIMIT, drop_unused_cookies, extract_native, is_unresolved_generic
 from yt_dlp.utils import DownloadError
+from extractor_routing import ExtractorRouteCache
 
 install_network_guard(allow_private=os.environ.get("MOMO_ALLOW_PRIVATE_HOSTS", "").lower() == "true")
 
@@ -35,6 +36,7 @@ def detect_js_runtimes():
     return {}
 
 JS_RUNTIMES = detect_js_runtimes()
+ROUTE_CACHE = ExtractorRouteCache()
 
 class InspectionYDL(yt_dlp.YoutubeDL):
     """Keep a bounded copy of the requested HTML for the fallback."""
@@ -79,9 +81,17 @@ def inspect(url, playlist):
     with InspectionYDL(options, url) as ydl:
         restrict_yt_dlp(ydl)
         ready = time.monotonic()
+        cached_key = ROUTE_CACHE.select(
+            url,
+            lambda key, page: ydl.get_info_extractor(key).suitable(page),
+        )
         try:
-            info = ydl.extract_info(url, download=False)
+            info = ydl.extract_info(url, download=False, ie_key=cached_key) if cached_key else ydl.extract_info(url, download=False)
         except DownloadError as exc:
+            if cached_key:
+                # A known route failed. Keep the normal public-page fallback
+                # available only for yt-dlp's explicit unsupported-URL result.
+                ROUTE_CACHE.forget(url)
             # Only unsupported URLs may use the bounded HTML metadata fallback.
             if playlist or "unsupported url" not in str(exc).lower():
                 raise
@@ -97,6 +107,10 @@ def inspect(url, playlist):
             raise ValueError("Unavailable")
         if info.get("has_drm"):
             raise ValueError("Protected media is not supported")
+        if not cached_key and not playlist:
+            selected_key = str(info.get("extractor_key") or "")
+            if selected_key in ydl._ies:
+                ROUTE_CACHE.remember(url, selected_key)
         if "formats" in info:
             info["formats"] = [f for f in info["formats"] if not f.get("has_drm")]
         info = normalize_generic_formats(ydl, info)

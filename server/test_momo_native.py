@@ -35,6 +35,9 @@ class FixtureServer(BaseHTTPRequestHandler):
             data = (b'<html><meta property="og:video" content="/opaque">'
                     b'<meta property="og:video:type" content="video/mp4"></html>')
             mime = "text/html"
+        elif self.path == "/og-url-no-type":
+            data = b'<html><meta property="og:video:url" content="/opaque"></html>'
+            mime = "text/html"
         elif self.path == "/bad":
             data = (b'<html><meta property="og:video" content="/not-media">'
                     b'<meta property="og:video:type" content="video/mp4"></html>')
@@ -58,6 +61,51 @@ class FixtureServer(BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+
+class NativeMetadataTests(unittest.TestCase):
+    def test_opaque_hentaicity_style_open_graph_url_requires_media_signature(self):
+        page = "https://www.hentaicity.com/video/fixture-abc123"
+        media_url = "https://www.hentaicity.com/media/opaque"
+        prefix = b"\x00\x00\x00\x18ftypisom" + (b"\x00" * 32)
+
+        class Response:
+            status = 206
+            headers = {"Content-Range": "bytes 0-43/12345", "Content-Type": "application/octet-stream"}
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def geturl(self): return media_url
+            def read(self, size): return prefix[:size]
+
+        class Opener:
+            def open(self, request, timeout):
+                if request.full_url != media_url or request.get_header("Range") != "bytes=0-4095":
+                    raise AssertionError("Native fallback must use a bounded range probe.")
+                return Response()
+
+        document = (b'<meta property="og:video:url" content="/media/opaque">', page)
+        info = native.extract_native(page, opener=Opener(), document=document)
+        self.assertEqual(info["extractor_key"], "MomoNative")
+        self.assertEqual(info["formats"][0]["ext"], "mp4")
+        self.assertEqual(info["formats"][0]["filesize"], 12345)
+
+    def test_opaque_open_graph_url_does_not_accept_an_html_response(self):
+        page = "https://www.hentaicity.com/video/fixture-abc123"
+        media_url = "https://www.hentaicity.com/media/opaque"
+
+        class Response:
+            status = 206
+            headers = {"Content-Range": "bytes 0-20/2000", "Content-Type": "text/html"}
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def geturl(self): return media_url
+            def read(self, size): return b"<html>access denied</html>"[:size]
+
+        class Opener:
+            def open(self, request, timeout): return Response()
+
+        document = (b'<meta property="og:video:url" content="/media/opaque">', page)
+        self.assertIsNone(native.extract_native(page, opener=Opener(), document=document))
 
 
 class NativeFixtureTests(unittest.TestCase):
@@ -102,7 +150,7 @@ class NativeFixtureTests(unittest.TestCase):
         cls.temp.cleanup()
 
     def test_nested_and_og_metadata_require_real_media(self):
-        for path in ("/nested", "/og"):
+        for path in ("/nested", "/og", "/og-url-no-type"):
             with self.subTest(path=path):
                 info = native.extract_native(self.base + path, opener=self.opener)
                 self.assertEqual(info["extractor_key"], "MomoNative")
