@@ -1,9 +1,14 @@
 import unittest
+from pathlib import Path
 from extractor_routing import ExtractorRouteCache
 from momo_native import candidates, drop_unused_cookies, is_unresolved_generic
 
 
 class RoutingTests(unittest.TestCase):
+    def test_route_module_is_copied_into_the_production_image(self):
+        dockerfile = Path(__file__).with_name("Dockerfile").read_text(encoding="utf-8")
+        self.assertRegex(dockerfile, r"(?m)^COPY [^\n]*\bextractor_routing\.py\b")
+
     def test_route_cache_is_bounded_and_evicts_least_recently_used(self):
         routes = ExtractorRouteCache(capacity=2)
         routes.remember("https://one.example/a", "One")

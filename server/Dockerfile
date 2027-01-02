@@ -9,7 +9,7 @@ RUN node --version && useradd -m -u 1000 momo && mkdir -m 0700 /tmp/momo-jobs &&
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY main.py momo_native.py inspect_worker.py network_guard.py media_pipeline.py guarded_downloader.py public_cache.py diagnostics.py adguard_dns.py transfer_metrics.py healthcheck.py request_limits.py guardian.py guardian_probe.py ./
+COPY main.py momo_native.py inspect_worker.py extractor_routing.py network_guard.py media_pipeline.py guarded_downloader.py public_cache.py diagnostics.py adguard_dns.py transfer_metrics.py healthcheck.py request_limits.py guardian.py guardian_probe.py ./
 
 ENV MOMO_WORK_DIR=/tmp/momo-jobs
 EXPOSE 8080
